@@ -591,6 +591,301 @@ test("filtra muletas genéricas (etc, grande, temas, questões, relação) e usa
   assert.equal(sentenceMatchesWords("Preservar o meio ambiente é urgente.", ["meio"]), true);
 });
 
+test("sanitizeTags e toSavedAnalysisSummary geram sumários leves e ordenados", async () => {
+  const { sanitizeTags, toSavedAnalysisSummary } = await import(
+    "./analysisExport"
+  );
+
+  const tags = sanitizeTags([
+    " Eleições ",
+    "eleições",
+    "Clima",
+    "",
+    "Amazônia",
+    "T1",
+    "T2",
+    "T3",
+    "T4",
+    "T5",
+    "T6",
+  ]);
+  assert.equal(tags.length, 8);
+  assert.deepEqual(tags.slice(0, 3), ["Eleições", "Clima", "Amazônia"]);
+
+  const summary = toSavedAnalysisSummary({
+    id: "an_sum_1",
+    title: "Pesquisa Clima",
+    surveyQuestion: "Qual prioridade ambiental?",
+    executiveSummary: "Resumo conciso.",
+    analyticalReport: "Relatório muito longo...",
+    sourceLabel: "clima.csv",
+    totalWordsRaw: 500,
+    totalConnectorsRemoved: 120,
+    totalRespondents: 80,
+    tags,
+    visibility: "team",
+    authorId: "u1",
+    authorName: "Pedro",
+    createdAt: "2026-12-11T10:00:00.000Z",
+    updatedAt: "2026-12-11T11:00:00.000Z",
+    clusters: [
+      {
+        id: "c1",
+        canonical: "Fiscalização",
+        totalCount: 25,
+        respondentCount: 18,
+        strategicScore: 85,
+        category: "Política Pública",
+        rationale: "R1",
+        strategicExplanation: "R1",
+        synonyms: [],
+        contexts: [],
+        nuances: [],
+        subthemes: [],
+        associatedThemes: [],
+      },
+      {
+        id: "c2",
+        canonical: "Desmatamento",
+        totalCount: 40,
+        respondentCount: 35,
+        strategicScore: 95,
+        category: "Meio Ambiente",
+        rationale: "R2",
+        strategicExplanation: "R2",
+        synonyms: [],
+        contexts: [],
+        nuances: [],
+        subthemes: [],
+        associatedThemes: [],
+      },
+    ],
+  });
+
+  assert.equal(summary.clusterCount, 2);
+  assert.equal(summary.topTerms.length, 2);
+  assert.equal(summary.topTerms[0].canonical, "Desmatamento");
+  assert.equal("analyticalReport" in summary, false);
+  assert.equal("clusters" in summary, false);
+});
+
+test("SavedAnalysesStore suporta getAnalysisById, sumários leves e updateAnalysis preservando autoria e visual", async () => {
+  const { AuthManager, SavedAnalysesStore, ForbiddenError } = await import(
+    "./authStore"
+  );
+
+  const tempDir = fs.mkdtempSync(
+    path.join(os.tmpdir(), "lexiconuvem-store-ext-")
+  );
+  const dbFile = path.join(tempDir, "store.db");
+
+  try {
+    const auth = new AuthManager(dbFile);
+    const admin = auth.claimInitialAdmin({
+      email: "admin@empresa.com",
+      name: "Admin",
+      password: "AdminPassword2026!",
+    });
+    const author = auth.createTeamUser({
+      email: "autor@empresa.com",
+      name: "Autora",
+      password: "AuthorPassword1!",
+      role: "analyst",
+    });
+    const other = auth.createTeamUser({
+      email: "outro@empresa.com",
+      name: "Outro",
+      password: "OtherPassword1!",
+      role: "analyst",
+    });
+
+    const store = new SavedAnalysesStore(auth.getDatabase());
+    const created = store.upsertAnalysis(
+      {
+        id: "an_visual_1",
+        title: "Título Original",
+        surveyQuestion: "Pergunta?",
+        executiveSummary: "Resumo",
+        analyticalReport: "Relatório completo confidencial",
+        visibility: "private",
+        tags: ["2026", "Educação"],
+        designConfig: {
+          paletteId: "noite-contraste",
+          colorByCategory: true,
+          fontPreset: "editorial-serif",
+          layoutGeometry: "radial",
+          orientation: "horizontal",
+          scaling: "sqrt",
+          padding: 8,
+          showSynonymBadgeCount: true,
+          minFontSize: 16,
+          maxFontSize: 48,
+        },
+        clusters: [
+          {
+            id: "cl1",
+            canonical: "Educação",
+            totalCount: 12,
+            respondentCount: 10,
+            category: "Social",
+          },
+        ],
+      },
+      author
+    );
+
+    assert.equal(store.getAnalysisById("nao_existe", author).status, "not_found");
+    assert.equal(store.getAnalysisById("an_visual_1", other).status, "forbidden");
+    assert.equal(store.getAnalysisById("an_visual_1", admin.user).status, "ok");
+
+    const loaded = store.getAnalysisById("an_visual_1", author);
+    assert.equal(loaded.status, "ok");
+    if (loaded.status === "ok") {
+      assert.equal(
+        (loaded.analysis.designConfig as { paletteId?: string })?.paletteId,
+        "noite-contraste"
+      );
+      assert.deepEqual(loaded.analysis.tags, ["2026", "Educação"]);
+    }
+
+    assert.throws(
+      () =>
+        store.updateAnalysis(
+          "an_visual_1",
+          { title: "Alterado por terceiro", clusters: [{ canonical: "X", totalCount: 1 }] },
+          other
+        ),
+      ForbiddenError
+    );
+
+    const updated = store.updateAnalysis(
+      "an_visual_1",
+      {
+        title: "Título Atualizado",
+        visibility: "team",
+        tags: ["2026", "Pública"],
+        clusters: created.clusters,
+      },
+      author
+    );
+    assert.ok(updated);
+    assert.equal(updated.id, "an_visual_1");
+    assert.equal(updated.authorId, author.id);
+    assert.equal(updated.createdAt, created.createdAt);
+    assert.equal(updated.title, "Título Atualizado");
+    assert.equal(updated.visibility, "team");
+
+    const summaries = store.listAnalysisSummariesForUser(other);
+    assert.equal(summaries.length, 1);
+    assert.equal(summaries[0].title, "Título Atualizado");
+    assert.equal(summaries[0].clusterCount, 1);
+    assert.deepEqual(summaries[0].tags, ["2026", "Pública"]);
+    assert.equal("analyticalReport" in summaries[0], false);
+    auth.close();
+  } finally {
+    fs.rmSync(tempDir, { recursive: true, force: true });
+  }
+});
+
+test("createPersistenceLayer em modo SQLite executa ciclo assíncrono completo de auth, settings e análises", async () => {
+  const { createPersistenceLayer } = await import("./persistenceLayer");
+
+  const tempDir = fs.mkdtempSync(
+    path.join(os.tmpdir(), "lexiconuvem-persist-")
+  );
+  const dbFile = path.join(tempDir, "persistence.db");
+  const prevBackend = process.env.PERSISTENCE_BACKEND;
+  const prevGeminiKey = process.env.GEMINI_API_KEY;
+
+  try {
+    process.env.PERSISTENCE_BACKEND = "sqlite";
+    delete process.env.GEMINI_API_KEY;
+
+    const layer = await createPersistenceLayer(dbFile);
+    assert.equal(layer.getStorageStatus().backend, "sqlite");
+    assert.equal(await layer.requiresInitialSetup(), true);
+
+    const admin = await layer.claimInitialAdmin({
+      email: "admin@persist.test",
+      name: "Admin Persist",
+      password: "SuperPassword2026!",
+    });
+    assert.equal(await layer.requiresInitialSetup(), false);
+    assert.ok(await layer.verifyRawSessionToken(admin.token));
+
+    const loginRes = await layer.login({
+      email: "admin@persist.test",
+      password: "SuperPassword2026!",
+    });
+    assert.ok(await layer.verifySessionToken(`Bearer ${loginRes.token}`));
+
+    const geminiStatus = await layer.setGeminiApiKey("AIzaPersistTestKey1234");
+    assert.equal(geminiStatus.configured, true);
+    assert.equal(geminiStatus.source, "admin-ui");
+    assert.equal((await layer.getEffectiveGeminiApiKey()).apiKey, "AIzaPersistTestKey1234");
+    const clearedGemini = await layer.clearGeminiApiKey();
+    assert.equal(clearedGemini.configured, false);
+
+    const created = await layer.createAnalysis(
+      {
+        id: "an_layer_1",
+        title: "Análise Layer",
+        surveyQuestion: "Como avaliam?",
+        executiveSummary: "Resumo layer",
+        analyticalReport: "Relatório layer",
+        visibility: "team",
+        tags: ["CloudRun"],
+        clusters: [
+          {
+            id: "c1",
+            canonical: "Transparência",
+            totalCount: 15,
+            respondentCount: 12,
+            category: "Governança",
+          },
+        ],
+      },
+      admin.user
+    );
+    assert.equal(created.id, "an_layer_1");
+
+    const summaries = await layer.listAnalysisSummariesForUser(admin.user);
+    assert.equal(summaries.length, 1);
+    assert.equal(summaries[0].clusterCount, 1);
+
+    const fetched = await layer.getAnalysisById("an_layer_1", admin.user);
+    assert.equal(fetched.status, "ok");
+
+    const updated = await layer.updateAnalysis(
+      "an_layer_1",
+      {
+        title: "Análise Layer v2",
+        clusters: created.clusters,
+      },
+      admin.user
+    );
+    assert.equal(updated?.title, "Análise Layer v2");
+
+    assert.equal(await layer.deleteAnalysis("an_layer_1", admin.user), "deleted");
+    await layer.logout(undefined, loginRes.token);
+    assert.equal(await layer.verifyRawSessionToken(loginRes.token), null);
+
+    await layer.close();
+  } finally {
+    if (prevBackend === undefined) {
+      delete process.env.PERSISTENCE_BACKEND;
+    } else {
+      process.env.PERSISTENCE_BACKEND = prevBackend;
+    }
+    if (prevGeminiKey === undefined) {
+      delete process.env.GEMINI_API_KEY;
+    } else {
+      process.env.GEMINI_API_KEY = prevGeminiKey;
+    }
+    fs.rmSync(tempDir, { recursive: true, force: true });
+  }
+});
+
 
 
 

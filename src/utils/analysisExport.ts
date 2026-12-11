@@ -1,3 +1,4 @@
+import { CloudDesignConfig } from "./cloudLayout";
 import { WordCluster } from "./portugueseNlp";
 
 export interface SavedAnalysisRecord {
@@ -11,11 +12,101 @@ export interface SavedAnalysisRecord {
   totalConnectorsRemoved: number;
   totalRespondents?: number;
   clusters: WordCluster[];
+  designConfig?: CloudDesignConfig;
+  tags?: string[];
+  step1Reflection?: string | null;
+  sourceMode?: "interactions-2step" | "antigravity-sandbox";
   visibility: "team" | "private";
   authorId: string;
   authorName: string;
   createdAt: string;
   updatedAt: string;
+}
+
+export interface SavedAnalysisTopTerm {
+  canonical: string;
+  totalCount: number;
+  respondentCount?: number;
+  category: string;
+}
+
+export interface SavedAnalysisSummary {
+  id: string;
+  title: string;
+  surveyQuestion: string;
+  executiveSummary: string;
+  sourceLabel: string;
+  totalWordsRaw: number;
+  totalConnectorsRemoved: number;
+  totalRespondents?: number;
+  clusterCount: number;
+  topTerms: SavedAnalysisTopTerm[];
+  tags: string[];
+  visibility: "team" | "private";
+  authorId: string;
+  authorName: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export function sanitizeTags(tags?: unknown): string[] {
+  if (!Array.isArray(tags)) return [];
+  const seen = new Set<string>();
+  const result: string[] = [];
+  for (const raw of tags) {
+    const clean = String(raw || "").trim().slice(0, 32);
+    if (!clean) continue;
+    const key = clean.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    result.push(clean);
+    if (result.length >= 8) break;
+  }
+  return result;
+}
+
+export function toSavedAnalysisSummary(
+  record: SavedAnalysisRecord
+): SavedAnalysisSummary {
+  const clusters = Array.isArray(record.clusters) ? record.clusters : [];
+  const sortedTop = [...clusters]
+    .sort((a, b) => {
+      const scoreB =
+        typeof b.respondentCount === "number" ? b.respondentCount : b.totalCount;
+      const scoreA =
+        typeof a.respondentCount === "number" ? a.respondentCount : a.totalCount;
+      return scoreB - scoreA;
+    })
+    .slice(0, 6)
+    .map((c) => ({
+      canonical: String(c.canonical || ""),
+      totalCount: Number(c.totalCount) || 0,
+      ...(typeof c.respondentCount === "number"
+        ? { respondentCount: c.respondentCount }
+        : {}),
+      category: String(c.category || ""),
+    }));
+
+  return {
+    id: record.id,
+    title: record.title,
+    surveyQuestion: record.surveyQuestion,
+    executiveSummary: record.executiveSummary,
+    sourceLabel: record.sourceLabel,
+    totalWordsRaw: record.totalWordsRaw,
+    totalConnectorsRemoved: record.totalConnectorsRemoved,
+    ...(typeof record.totalRespondents === "number"
+      ? { totalRespondents: record.totalRespondents }
+      : {}),
+    clusterCount: clusters.length,
+    topTerms: sortedTop,
+    tags: sanitizeTags(record.tags),
+    visibility: record.visibility === "private" ? "private" : "team",
+    authorId: record.authorId,
+    authorName: record.authorName,
+    createdAt: record.createdAt,
+    updatedAt: record.updatedAt,
+  };
 }
 
 // Validation constants synchronized verbatim with firebase-blueprint.json & firestore.rules
@@ -46,6 +137,10 @@ export function sanitizeSavedAnalysisPayload(input: {
   totalConnectorsRemoved: number;
   totalRespondents?: number;
   clusters: WordCluster[];
+  designConfig?: CloudDesignConfig;
+  tags?: string[];
+  step1Reflection?: string | null;
+  sourceMode?: "interactions-2step" | "antigravity-sandbox";
   visibility?: "team" | "private";
   authorId: string;
   authorName: string;
@@ -106,10 +201,10 @@ export function sanitizeSavedAnalysisPayload(input: {
   return {
     id: safeId,
     title:
-      (input.title || "Análise de Pesquisa Intercept Brasil")
+      (input.title || "Análise de Pesquisa")
         .trim()
         .slice(0, SAVED_ANALYSIS_CONSTRAINTS.TITLE_MAX_LEN) ||
-      "Análise de Pesquisa Intercept Brasil",
+      "Análise de Pesquisa",
     surveyQuestion:
       (input.surveyQuestion || "Questão aberta da pesquisa")
         .trim()
@@ -126,10 +221,10 @@ export function sanitizeSavedAnalysisPayload(input: {
         .slice(0, SAVED_ANALYSIS_CONSTRAINTS.REPORT_MAX_LEN) ||
       "Relatório analítico fluido.",
     sourceLabel:
-      (input.sourceLabel || "Respostas dos Leitores")
+      (input.sourceLabel || "Respostas Abertas")
         .trim()
         .slice(0, SAVED_ANALYSIS_CONSTRAINTS.SOURCE_MAX_LEN) ||
-      "Respostas dos Leitores",
+      "Respostas Abertas",
     totalWordsRaw: Math.max(
       0,
       Math.min(10000000, Math.round(Number(input.totalWordsRaw) || 0))
@@ -167,15 +262,25 @@ export function sanitizeSavedAnalysisPayload(input: {
               associatedThemes: [],
             },
           ],
+    ...(input.designConfig ? { designConfig: input.designConfig } : {}),
+    tags: sanitizeTags(input.tags),
+    ...(typeof input.step1Reflection === "string" &&
+    input.step1Reflection.trim()
+      ? { step1Reflection: input.step1Reflection.trim().slice(0, 4000) }
+      : {}),
+    ...(input.sourceMode === "interactions-2step" ||
+    input.sourceMode === "antigravity-sandbox"
+      ? { sourceMode: input.sourceMode }
+      : {}),
     visibility: (input.visibility === "private" ? "private" : "team") as
       | "team"
       | "private",
     authorId: safeAuthorId,
     authorName:
-      (input.authorName || "Analista Intercept")
+      (input.authorName || "Analista")
         .trim()
         .slice(0, SAVED_ANALYSIS_CONSTRAINTS.AUTHOR_NAME_MAX_LEN) ||
-      "Analista Intercept",
+      "Analista",
   };
 }
 
@@ -199,9 +304,9 @@ export function formatAnalysisAsMarkdown(data: {
   const lines: string[] = [
     `# ${data.title}`,
     ``,
-    `- **Organização:** Intercept Brasil — Inteligência Qualitativa (LéxicoNuvem)`,
+    `- **Plataforma:** LéxicoNuvem — Inteligência Qualitativa em Questões Abertas`,
     `- **Fonte dos Dados:** ${data.sourceLabel}`,
-    `- **Responsável:** ${data.authorName || "Equipe Intercept Brasil"}`,
+    `- **Responsável:** ${data.authorName || "Equipe"}`,
     `- **Data da Exportação:** ${dateStr}`,
     ``,
     `---`,

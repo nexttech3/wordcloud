@@ -2,6 +2,14 @@ import crypto from "crypto";
 import fs from "fs";
 import path from "path";
 import { DatabaseSync } from "node:sqlite";
+import {
+  sanitizeTags,
+  type SavedAnalysisRecord,
+  type SavedAnalysisSummary,
+  toSavedAnalysisSummary,
+} from "./analysisExport";
+import type { CloudDesignConfig } from "./cloudLayout";
+import type { WordCluster } from "./portugueseNlp";
 
 export type UserRole = "admin" | "analyst";
 
@@ -14,7 +22,7 @@ export interface PublicUserRecord {
   source: "env" | "claimed" | "team";
 }
 
-interface StoredUserRecord extends PublicUserRecord {
+export interface StoredUserRecord extends PublicUserRecord {
   salt: string;
   passwordHash: string;
 }
@@ -30,6 +38,10 @@ export interface SavedAnalysisEntity {
   totalConnectorsRemoved: number;
   totalRespondents?: number;
   clusters: unknown[];
+  designConfig?: CloudDesignConfig | Record<string, unknown>;
+  tags?: string[];
+  step1Reflection?: string | null;
+  sourceMode?: "interactions-2step" | "antigravity-sandbox";
   visibility: "team" | "private";
   authorId: string;
   authorName: string;
@@ -244,7 +256,7 @@ export class AuthManager {
     }
 
     const email = (input.email || "").trim().toLowerCase();
-    const name = (input.name || "").trim() || "Administrador Intercept";
+    const name = (input.name || "").trim() || "Administrador";
     const password = input.password || "";
 
     if (!email || !email.includes("@")) {
@@ -572,6 +584,131 @@ export class AuthManager {
   }
 }
 
+export function canReadSavedAnalysis(
+  analysis: Pick<SavedAnalysisEntity, "visibility" | "authorId">,
+  user: PublicUserRecord
+): boolean {
+  return (
+    analysis.visibility === "team" ||
+    analysis.authorId === user.id ||
+    user.role === "admin"
+  );
+}
+
+export function canModifySavedAnalysis(
+  analysis: Pick<SavedAnalysisEntity, "authorId">,
+  user: PublicUserRecord
+): boolean {
+  return analysis.authorId === user.id || user.role === "admin";
+}
+
+export function normalizeSavedAnalysisId(rawId?: unknown): string {
+  const cleaned = String(rawId || "")
+    .replace(/[^a-zA-Z0-9_-]/g, "_")
+    .slice(0, 128);
+  return (
+    cleaned ||
+    `analysis_${Date.now()}_${crypto.randomBytes(3).toString("hex")}`
+  );
+}
+
+export function buildSavedAnalysisEntity(
+  id: string,
+  body: Record<string, unknown>,
+  user: PublicUserRecord,
+  existing: SavedAnalysisEntity | null,
+  nowIso = new Date().toISOString()
+): SavedAnalysisEntity {
+  const rawRespondents = body.totalRespondents;
+  const totalRespondents =
+    typeof rawRespondents === "number" &&
+    Number.isFinite(rawRespondents) &&
+    rawRespondents >= 0
+      ? Math.round(rawRespondents)
+      : existing?.totalRespondents;
+
+  const rawDesign = body.designConfig;
+  const designConfig =
+    rawDesign && typeof rawDesign === "object" && !Array.isArray(rawDesign)
+      ? (rawDesign as Record<string, unknown>)
+      : existing?.designConfig;
+
+  const rawTags =
+    body.tags !== undefined ? sanitizeTags(body.tags) : existing?.tags ?? [];
+
+  const rawStep1 =
+    typeof body.step1Reflection === "string"
+      ? body.step1Reflection.trim().slice(0, 4000) || null
+      : existing?.step1Reflection ?? null;
+
+  const rawSourceMode =
+    body.sourceMode === "interactions-2step" ||
+    body.sourceMode === "antigravity-sandbox"
+      ? body.sourceMode
+      : existing?.sourceMode;
+
+  return {
+    id,
+    title: String(body.title || existing?.title || "Análise de Pesquisa")
+      .trim()
+      .slice(0, 160) || "Análise de Pesquisa",
+    surveyQuestion: String(
+      body.surveyQuestion ?? existing?.surveyQuestion ?? ""
+    ).slice(0, 500),
+    executiveSummary: String(
+      body.executiveSummary ?? existing?.executiveSummary ?? ""
+    ).slice(0, 1200),
+    analyticalReport: String(
+      body.analyticalReport ?? existing?.analyticalReport ?? ""
+    ).slice(0, 15000),
+    sourceLabel: String(
+      body.sourceLabel ?? existing?.sourceLabel ?? "Pesquisa Aberta"
+    ).slice(0, 200),
+    totalWordsRaw: Math.max(
+      0,
+      Math.round(Number(body.totalWordsRaw ?? existing?.totalWordsRaw ?? 0) || 0)
+    ),
+    totalConnectorsRemoved: Math.max(
+      0,
+      Math.round(
+        Number(
+          body.totalConnectorsRemoved ?? existing?.totalConnectorsRemoved ?? 0
+        ) || 0
+      )
+    ),
+    ...(totalRespondents !== undefined ? { totalRespondents } : {}),
+    clusters: Array.isArray(body.clusters)
+      ? body.clusters.slice(0, 60)
+      : existing?.clusters ?? [],
+    ...(designConfig ? { designConfig } : {}),
+    tags: rawTags,
+    ...(rawStep1 ? { step1Reflection: rawStep1 } : {}),
+    ...(rawSourceMode ? { sourceMode: rawSourceMode } : {}),
+    visibility:
+      body.visibility === "private"
+        ? "private"
+        : body.visibility === "team"
+          ? "team"
+          : existing?.visibility || "team",
+    authorId: existing ? existing.authorId : user.id,
+    authorName: existing
+      ? existing.authorName
+      : String(body.authorName || user.name || "Analista").slice(0, 120),
+    createdAt: existing ? existing.createdAt : nowIso,
+    updatedAt: nowIso,
+  };
+}
+
+export function entityToSummary(
+  entity: SavedAnalysisEntity
+): SavedAnalysisSummary {
+  return toSavedAnalysisSummary({
+    ...entity,
+    clusters: (entity.clusters || []) as WordCluster[],
+    designConfig: entity.designConfig as CloudDesignConfig | undefined,
+  } as SavedAnalysisRecord);
+}
+
 export class SavedAnalysesStore {
   private db: DatabaseSync;
 
@@ -609,16 +746,40 @@ export class SavedAnalysesStore {
     return results;
   }
 
+  public listAnalysisSummariesForUser(
+    user: PublicUserRecord
+  ): SavedAnalysisSummary[] {
+    return this.listAnalysesForUser(user).map(entityToSummary);
+  }
+
+  public getAnalysisById(
+    id: string,
+    user: PublicUserRecord
+  ):
+    | { status: "ok"; analysis: SavedAnalysisEntity }
+    | { status: "not_found" }
+    | { status: "forbidden" } {
+    const row = this.db
+      .prepare("SELECT payload_json FROM saved_analyses WHERE id = ?")
+      .get(id) as { payload_json: string } | undefined;
+
+    if (!row) return { status: "not_found" };
+    try {
+      const entity = JSON.parse(row.payload_json) as SavedAnalysisEntity;
+      if (!canReadSavedAnalysis(entity, user)) {
+        return { status: "forbidden" };
+      }
+      return { status: "ok", analysis: entity };
+    } catch {
+      return { status: "not_found" };
+    }
+  }
+
   public upsertAnalysis(
     body: Record<string, unknown>,
     user: PublicUserRecord
   ): SavedAnalysisEntity {
-    const id =
-      String(body.id || `analysis_${Date.now()}`)
-        .replace(/[^a-zA-Z0-9_-]/g, "_")
-        .slice(0, 128) || `analysis_${Date.now()}`;
-    const nowIso = new Date().toISOString();
-
+    const id = normalizeSavedAnalysisId(body.id);
     const existingRow = this.db
       .prepare("SELECT payload_json FROM saved_analyses WHERE id = ?")
       .get(id) as { payload_json: string } | undefined;
@@ -626,47 +787,43 @@ export class SavedAnalysesStore {
     let existing: SavedAnalysisEntity | null = null;
     if (existingRow) {
       existing = JSON.parse(existingRow.payload_json) as SavedAnalysisEntity;
-      if (existing.authorId !== user.id && user.role !== "admin") {
+      if (!canModifySavedAnalysis(existing, user)) {
         throw new ForbiddenError(
           "Apenas o autor ou um administrador pode alterar esta análise."
         );
       }
     }
 
-    const rawRespondents = body.totalRespondents;
-    const totalRespondents =
-      typeof rawRespondents === "number" &&
-      Number.isFinite(rawRespondents) &&
-      rawRespondents >= 0
-        ? Math.round(rawRespondents)
-        : existing?.totalRespondents;
+    const record = buildSavedAnalysisEntity(id, body, user, existing);
+    this.saveRecord(record);
+    return record;
+  }
 
-    const record: SavedAnalysisEntity = {
-      id,
-      title: String(body.title || "Análise Intercept Brasil").slice(0, 160),
-      surveyQuestion: String(body.surveyQuestion || "").slice(0, 500),
-      executiveSummary: String(body.executiveSummary || "").slice(0, 1200),
-      analyticalReport: String(body.analyticalReport || "").slice(0, 15000),
-      sourceLabel: String(body.sourceLabel || "Pesquisa Intercept").slice(
-        0,
-        200
-      ),
-      totalWordsRaw: Math.max(0, Math.round(Number(body.totalWordsRaw) || 0)),
-      totalConnectorsRemoved: Math.max(
-        0,
-        Math.round(Number(body.totalConnectorsRemoved) || 0)
-      ),
-      ...(totalRespondents !== undefined ? { totalRespondents } : {}),
-      clusters: Array.isArray(body.clusters) ? body.clusters.slice(0, 60) : [],
-      visibility: body.visibility === "private" ? "private" : "team",
-      authorId: existing ? existing.authorId : user.id,
-      authorName: existing
-        ? existing.authorName
-        : String(body.authorName || user.name || "Analista").slice(0, 120),
-      createdAt: existing ? existing.createdAt : nowIso,
-      updatedAt: nowIso,
-    };
+  public updateAnalysis(
+    id: string,
+    body: Record<string, unknown>,
+    user: PublicUserRecord
+  ): SavedAnalysisEntity | null {
+    const safeId = normalizeSavedAnalysisId(id);
+    const existingRow = this.db
+      .prepare("SELECT payload_json FROM saved_analyses WHERE id = ?")
+      .get(safeId) as { payload_json: string } | undefined;
 
+    if (!existingRow) return null;
+
+    const existing = JSON.parse(existingRow.payload_json) as SavedAnalysisEntity;
+    if (!canModifySavedAnalysis(existing, user)) {
+      throw new ForbiddenError(
+        "Apenas o autor ou um administrador pode alterar esta análise."
+      );
+    }
+
+    const record = buildSavedAnalysisEntity(safeId, body, user, existing);
+    this.saveRecord(record);
+    return record;
+  }
+
+  private saveRecord(record: SavedAnalysisEntity): void {
     this.db
       .prepare(
         `INSERT INTO saved_analyses (id, visibility, author_id, updated_at, payload_json)
@@ -683,8 +840,6 @@ export class SavedAnalysesStore {
         record.updatedAt,
         JSON.stringify(record)
       );
-
-    return record;
   }
 
   public deleteAnalysis(

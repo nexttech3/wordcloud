@@ -1,4 +1,5 @@
 import "dotenv/config";
+import crypto from "crypto";
 import express from "express";
 import fs from "fs";
 import path from "path";
@@ -6,14 +7,11 @@ import { fileURLToPath } from "url";
 import { GoogleGenAI, Type } from "@google/genai";
 import { parseAndRepairGeminiJson } from "./src/utils/jsonRepair.ts";
 import {
-  AppSettingsStore,
-  AuthManager,
   ForbiddenError,
   type PublicUserRecord,
-  resolveDefaultDbPath,
-  SavedAnalysesStore,
   SlidingWindowRateLimiter,
 } from "./src/utils/authStore.ts";
+import { createPersistenceLayer } from "./src/utils/persistenceLayer.ts";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -150,9 +148,15 @@ function extractStepText(steps: InteractionStepLike[] | undefined): {
 }
 
 async function startServer() {
-  const authManager = new AuthManager(resolveDefaultDbPath());
-  const savedAnalysesStore = new SavedAnalysesStore(authManager.getDatabase());
-  const appSettingsStore = new AppSettingsStore(authManager.getDatabase());
+  const persistence = await createPersistenceLayer();
+  const storageStatus = persistence.getStorageStatus();
+  console.log(
+    `[Persistência] Backend ativo: ${
+      storageStatus.backend === "firestore"
+        ? `Google Cloud Firestore (projeto=${storageStatus.projectId || "auto"}, db=${storageStatus.databaseId || "(default)"})`
+        : "SQLite Local"
+    }${storageStatus.isCloudRun ? " [Cloud Run]" : ""}`
+  );
   const authRateLimiter = new SlidingWindowRateLimiter(10, 15 * 60 * 1000);
 
   const app = express();
@@ -160,6 +164,14 @@ async function startServer() {
 
   app.set("trust proxy", 1);
   app.use(express.json({ limit: "15mb" }));
+
+  // Health endpoint for Cloud Run readiness/liveness probes
+  app.get("/api/health", (_req, res) => {
+    res.json({
+      ok: true,
+      storage: persistence.getStorageStatus(),
+    });
+  });
 
   // Global anti-indexing HTTP header so Google and search engines never index the app
   app.use((_req, res, next) => {
@@ -192,56 +204,75 @@ async function startServer() {
   });
 
   // Authentication helper middlewares (supports Authorization Bearer or HttpOnly cookie)
-  const getAuthenticatedUser = (
+  const getAuthenticatedUser = async (
     req: express.Request
-  ): PublicUserRecord | null => {
+  ): Promise<PublicUserRecord | null> => {
     const authHeader = req.headers.authorization;
-    const fromHeader = authManager.verifySessionToken(authHeader);
+    const fromHeader = await persistence.verifySessionToken(authHeader);
     if (fromHeader) return fromHeader;
 
     const cookies = parseCookieHeader(req.headers.cookie);
     const cookieToken = cookies[SESSION_COOKIE_NAME];
-    return authManager.verifyRawSessionToken(cookieToken);
+    return persistence.verifyRawSessionToken(cookieToken);
   };
 
-  const requireAuth: express.RequestHandler = (req, res, next) => {
-    const user = getAuthenticatedUser(req);
-    if (!user) {
-      res.status(401).json({
-        error: "Sessão expirada ou não autenticada. Faça login para continuar.",
-      });
-      return;
+  const requireAuth: express.RequestHandler = async (req, res, next) => {
+    try {
+      const user = await getAuthenticatedUser(req);
+      if (!user) {
+        res.status(401).json({
+          error:
+            "Sessão expirada ou não autenticada. Faça login para continuar.",
+        });
+        return;
+      }
+      (req as express.Request & { user?: PublicUserRecord }).user = user;
+      next();
+    } catch (err) {
+      next(err);
     }
-    (req as express.Request & { user?: PublicUserRecord }).user = user;
-    next();
   };
 
-  const requireAdmin: express.RequestHandler = (req, res, next) => {
-    const user = getAuthenticatedUser(req);
-    if (!user) {
-      res.status(401).json({
-        error: "Sessão expirada ou não autenticada. Faça login para continuar.",
-      });
-      return;
+  const requireAdmin: express.RequestHandler = async (req, res, next) => {
+    try {
+      const user = await getAuthenticatedUser(req);
+      if (!user) {
+        res.status(401).json({
+          error:
+            "Sessão expirada ou não autenticada. Faça login para continuar.",
+        });
+        return;
+      }
+      if (user.role !== "admin") {
+        res.status(403).json({
+          error: "Acesso restrito a administradores do sistema.",
+        });
+        return;
+      }
+      (req as express.Request & { user?: PublicUserRecord }).user = user;
+      next();
+    } catch (err) {
+      next(err);
     }
-    if (user.role !== "admin") {
-      res.status(403).json({
-        error: "Acesso restrito a administradores do sistema.",
-      });
-      return;
-    }
-    (req as express.Request & { user?: PublicUserRecord }).user = user;
-    next();
   };
 
   /**
    * Authentication & Initial Admin Bootstrap Routes
    */
-  app.get("/api/auth/status", (_req, res) => {
-    res.json(authManager.getAuthStatus());
+  app.get("/api/auth/status", async (_req, res) => {
+    try {
+      res.json(await persistence.getAuthStatus());
+    } catch (err: unknown) {
+      res.status(500).json({
+        error:
+          err instanceof Error
+            ? err.message
+            : "Erro ao verificar status de autenticação.",
+      });
+    }
   });
 
-  app.post("/api/auth/setup-admin", (req, res) => {
+  app.post("/api/auth/setup-admin", async (req, res) => {
     const clientIp = req.ip || req.socket.remoteAddress || "unknown";
     const rateKey = `setup:${clientIp}`;
     const limitCheck = authRateLimiter.consume(rateKey);
@@ -255,7 +286,7 @@ async function startServer() {
 
     try {
       const { email, name, password } = req.body || {};
-      const result = authManager.claimInitialAdmin({
+      const result = await persistence.claimInitialAdmin({
         email: String(email || ""),
         name: String(name || ""),
         password: String(password || ""),
@@ -272,7 +303,7 @@ async function startServer() {
     }
   });
 
-  app.post("/api/auth/login", (req, res) => {
+  app.post("/api/auth/login", async (req, res) => {
     const clientIp = req.ip || req.socket.remoteAddress || "unknown";
     const rateKey = `login:${clientIp}`;
     const limitStatus = authRateLimiter.check(rateKey);
@@ -286,7 +317,7 @@ async function startServer() {
 
     try {
       const { email, password } = req.body || {};
-      const result = authManager.login({
+      const result = await persistence.login({
         email: String(email || ""),
         password: String(password || ""),
       });
@@ -301,9 +332,9 @@ async function startServer() {
     }
   });
 
-  app.post("/api/auth/logout", (req, res) => {
+  app.post("/api/auth/logout", async (req, res) => {
     const cookies = parseCookieHeader(req.headers.cookie);
-    authManager.logout(
+    await persistence.logout(
       req.headers.authorization,
       cookies[SESSION_COOKIE_NAME]
     );
@@ -319,22 +350,30 @@ async function startServer() {
   /**
    * Admin Module Routes (Protected by requireAdmin)
    */
-  app.get("/api/admin/users", requireAdmin, (_req, res) => {
-    res.json({
-      users: authManager.listUsers(),
-      securityStatus: {
-        robotsTxtBlocked: true,
-        xRobotsTagNoIndex: true,
-        metaRobotsNoIndex: true,
-        hasEnvAdminConfigured: authManager.hasEnvAdmin(),
-      },
-    });
+  app.get("/api/admin/users", requireAdmin, async (_req, res) => {
+    try {
+      res.json({
+        users: await persistence.listUsers(),
+        securityStatus: {
+          robotsTxtBlocked: true,
+          xRobotsTagNoIndex: true,
+          metaRobotsNoIndex: true,
+          hasEnvAdminConfigured: persistence.hasEnvAdmin(),
+          storageStatus: persistence.getStorageStatus(),
+        },
+      });
+    } catch (err: unknown) {
+      res.status(500).json({
+        error:
+          err instanceof Error ? err.message : "Erro ao listar usuários.",
+      });
+    }
   });
 
-  app.post("/api/admin/users", requireAdmin, (req, res) => {
+  app.post("/api/admin/users", requireAdmin, async (req, res) => {
     try {
       const { email, name, password, role } = req.body || {};
-      const created = authManager.createTeamUser({
+      const created = await persistence.createTeamUser({
         email: String(email || ""),
         name: String(name || ""),
         password: String(password || ""),
@@ -348,11 +387,11 @@ async function startServer() {
     }
   });
 
-  const handleUpdateUserPassword: express.RequestHandler = (req, res) => {
+  const handleUpdateUserPassword: express.RequestHandler = async (req, res) => {
     try {
       const userId = String(req.params.id || "");
       const { newPassword } = req.body || {};
-      authManager.updateUserPassword(userId, String(newPassword || ""));
+      await persistence.updateUserPassword(userId, String(newPassword || ""));
       res.json({ ok: true });
     } catch (err: unknown) {
       const msg =
@@ -364,11 +403,11 @@ async function startServer() {
   app.post("/api/admin/users/:id/password", requireAdmin, handleUpdateUserPassword);
   app.patch("/api/admin/users/:id/password", requireAdmin, handleUpdateUserPassword);
 
-  app.delete("/api/admin/users/:id", requireAdmin, (req, res) => {
+  app.delete("/api/admin/users/:id", requireAdmin, async (req, res) => {
     try {
       const user = (req as express.Request & { user?: PublicUserRecord }).user!;
       const userId = String(req.params.id || "");
-      authManager.deleteTeamUser(userId, user.id);
+      await persistence.deleteTeamUser(userId, user.id);
       res.json({ ok: true });
     } catch (err: unknown) {
       const msg =
@@ -380,14 +419,23 @@ async function startServer() {
   /**
    * Admin Gemini API Configuration Routes (Protected by requireAdmin)
    */
-  app.get("/api/admin/gemini-config", requireAdmin, (_req, res) => {
-    res.json(appSettingsStore.getPublicGeminiConfigStatus());
+  app.get("/api/admin/gemini-config", requireAdmin, async (_req, res) => {
+    try {
+      res.json(await persistence.getPublicGeminiConfigStatus());
+    } catch (err: unknown) {
+      res.status(500).json({
+        error:
+          err instanceof Error
+            ? err.message
+            : "Erro ao consultar configuração Gemini.",
+      });
+    }
   });
 
-  app.put("/api/admin/gemini-config", requireAdmin, (req, res) => {
+  app.put("/api/admin/gemini-config", requireAdmin, async (req, res) => {
     try {
       const rawKey = String(req.body?.apiKey || "");
-      const status = appSettingsStore.setGeminiApiKey(rawKey);
+      const status = await persistence.setGeminiApiKey(rawKey);
       res.json(status);
     } catch (err: unknown) {
       const msg =
@@ -398,14 +446,23 @@ async function startServer() {
     }
   });
 
-  app.delete("/api/admin/gemini-config", requireAdmin, (_req, res) => {
-    const status = appSettingsStore.clearGeminiApiKey();
-    res.json(status);
+  app.delete("/api/admin/gemini-config", requireAdmin, async (_req, res) => {
+    try {
+      const status = await persistence.clearGeminiApiKey();
+      res.json(status);
+    } catch (err: unknown) {
+      res.status(500).json({
+        error:
+          err instanceof Error
+            ? err.message
+            : "Erro ao remover chave da API Gemini.",
+      });
+    }
   });
 
   app.post("/api/admin/gemini-config/test", requireAdmin, async (req, res) => {
     const typedKey = String(req.body?.apiKey || "").trim();
-    const effective = appSettingsStore.getEffectiveGeminiApiKey();
+    const effective = await persistence.getEffectiveGeminiApiKey();
     const keyToTest = typedKey || effective.apiKey;
 
     if (!keyToTest) {
@@ -451,18 +508,67 @@ async function startServer() {
   });
 
   /**
-   * Shared Saved Analyses Library Routes (Protected by requireAuth + SQLite persistence)
+   * Shared Saved Analyses Library Routes (Protected by requireAuth + Firestore/SQLite persistence)
    */
-  app.get("/api/saved-analyses", requireAuth, (req, res) => {
-    const user = (req as express.Request & { user?: PublicUserRecord }).user!;
-    const list = savedAnalysesStore.listAnalysesForUser(user);
-    res.json({ analyses: list });
-  });
-
-  app.post("/api/saved-analyses", requireAuth, (req, res) => {
+  app.get("/api/saved-analyses", requireAuth, async (req, res) => {
     try {
       const user = (req as express.Request & { user?: PublicUserRecord }).user!;
-      const record = savedAnalysesStore.upsertAnalysis(req.body || {}, user);
+      const analyses = await persistence.listAnalysisSummariesForUser(user);
+      res.json({
+        analyses,
+        storageBackend: persistence.getStorageStatus().backend,
+      });
+    } catch (err: unknown) {
+      res.status(500).json({
+        error:
+          err instanceof Error
+            ? err.message
+            : "Erro ao listar análises salvas.",
+      });
+    }
+  });
+
+  app.get("/api/saved-analyses/:id", requireAuth, async (req, res) => {
+    try {
+      const user = (req as express.Request & { user?: PublicUserRecord }).user!;
+      const id = String(req.params.id || "");
+      const outcome = await persistence.getAnalysisById(id, user);
+      if (outcome.status === "not_found") {
+        res.status(404).json({ error: "Análise não encontrada." });
+        return;
+      }
+      if (outcome.status === "forbidden") {
+        res.status(403).json({
+          error:
+            "Esta análise é privada e pertence a outro usuário da equipe.",
+        });
+        return;
+      }
+      res.json({ analysis: outcome.analysis });
+    } catch (err: unknown) {
+      res.status(500).json({
+        error:
+          err instanceof Error ? err.message : "Erro ao carregar análise.",
+      });
+    }
+  });
+
+  app.post("/api/saved-analyses", requireAuth, async (req, res) => {
+    try {
+      const user = (req as express.Request & { user?: PublicUserRecord }).user!;
+      const body = req.body || {};
+      if (!Array.isArray(body.clusters) || body.clusters.length === 0) {
+        res.status(400).json({
+          error:
+            "Execute a análise com os agentes antes de salvar na Biblioteca (nenhum termo gerado).",
+        });
+        return;
+      }
+      const uniqueId = `analysis_${Date.now()}_${crypto.randomBytes(3).toString("hex")}`;
+      const record = await persistence.createAnalysis(
+        { ...body, id: uniqueId },
+        user
+      );
       res.status(201).json({ analysis: record });
     } catch (err: unknown) {
       if (err instanceof ForbiddenError) {
@@ -475,21 +581,57 @@ async function startServer() {
     }
   });
 
-  app.delete("/api/saved-analyses/:id", requireAuth, (req, res) => {
-    const user = (req as express.Request & { user?: PublicUserRecord }).user!;
-    const id = String(req.params.id || "");
-    const outcome = savedAnalysesStore.deleteAnalysis(id, user);
-    if (outcome === "not_found") {
-      res.status(404).json({ error: "Análise não encontrada." });
-      return;
+  app.put("/api/saved-analyses/:id", requireAuth, async (req, res) => {
+    try {
+      const user = (req as express.Request & { user?: PublicUserRecord }).user!;
+      const id = String(req.params.id || "");
+      const body = req.body || {};
+      if (!Array.isArray(body.clusters) || body.clusters.length === 0) {
+        res.status(400).json({
+          error:
+            "Não é possível atualizar a análise sem termos na nuvem de palavras.",
+        });
+        return;
+      }
+      const updated = await persistence.updateAnalysis(id, body, user);
+      if (!updated) {
+        res.status(404).json({ error: "Análise não encontrada." });
+        return;
+      }
+      res.json({ analysis: updated });
+    } catch (err: unknown) {
+      if (err instanceof ForbiddenError) {
+        res.status(403).json({ error: err.message });
+        return;
+      }
+      const msg =
+        err instanceof Error ? err.message : "Erro ao atualizar análise.";
+      res.status(400).json({ error: msg });
     }
-    if (outcome === "forbidden") {
-      res.status(403).json({
-        error: "Apenas o autor ou um administrador pode remover esta análise.",
+  });
+
+  app.delete("/api/saved-analyses/:id", requireAuth, async (req, res) => {
+    try {
+      const user = (req as express.Request & { user?: PublicUserRecord }).user!;
+      const id = String(req.params.id || "");
+      const outcome = await persistence.deleteAnalysis(id, user);
+      if (outcome === "not_found") {
+        res.status(404).json({ error: "Análise não encontrada." });
+        return;
+      }
+      if (outcome === "forbidden") {
+        res.status(403).json({
+          error: "Apenas o autor ou um administrador pode remover esta análise.",
+        });
+        return;
+      }
+      res.json({ ok: true });
+    } catch (err: unknown) {
+      res.status(500).json({
+        error:
+          err instanceof Error ? err.message : "Erro ao remover análise.",
       });
-      return;
     }
-    res.json({ ok: true });
   });
 
   /**
@@ -497,7 +639,7 @@ async function startServer() {
    * Protected by server-side authentication.
    */
   app.post("/api/analyze-corpus", async (req, res) => {
-    const authUser = getAuthenticatedUser(req);
+    const authUser = await getAuthenticatedUser(req);
     if (!authUser) {
       res.status(401).json({
         error: "Não autenticado. Faça login para executar a análise.",
@@ -543,7 +685,7 @@ async function startServer() {
         maxTerms = 26,
       } = req.body;
 
-      const { apiKey } = appSettingsStore.getEffectiveGeminiApiKey();
+      const { apiKey } = await persistence.getEffectiveGeminiApiKey();
       if (!apiKey) {
         sendEvent({
           type: "error",
@@ -1598,7 +1740,7 @@ SUA MISSÃO COMO CLASSIFICADOR (USE PYTHON SOBRE "${SANDBOX_CSV_PATH}" SE ESTIVE
         sourceMode,
       } = req.body;
 
-      const { apiKey } = appSettingsStore.getEffectiveGeminiApiKey();
+      const { apiKey } = await persistence.getEffectiveGeminiApiKey();
       if (!apiKey) {
         res.status(500).json({
           error:

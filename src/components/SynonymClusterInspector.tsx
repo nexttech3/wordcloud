@@ -30,6 +30,7 @@ interface SynonymClusterInspectorProps {
   interactionTraces: InteractionStepTrace[];
   sourceMode?: "local-preview" | "interactions-2step" | "antigravity-sandbox";
   onOpenSaveAndExportModal?: () => void;
+  readOnly?: boolean;
 }
 
 export const SynonymClusterInspector: React.FC<
@@ -48,6 +49,7 @@ export const SynonymClusterInspector: React.FC<
   interactionTraces,
   sourceMode = "local-preview",
   onOpenSaveAndExportModal,
+  readOnly = false,
 }) => {
   const [mergeTargetId, setMergeTargetId] = useState<string>("");
   const [editingCanonical, setEditingCanonical] = useState<string>("");
@@ -128,7 +130,7 @@ export const SynonymClusterInspector: React.FC<
                 )}
               </div>
 
-              {isEditingName ? (
+              {!readOnly && isEditingName ? (
                 <form
                   onSubmit={handleSaveRename}
                   className="mt-1.5 flex items-center gap-2"
@@ -185,27 +187,31 @@ export const SynonymClusterInspector: React.FC<
                   </div>
                 )}
               </div>
-              <button
-                type="button"
-                onClick={() => onDeepDiveCluster(selectedCluster)}
-                disabled={isDeepDivingCluster}
-                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-white bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 rounded-lg transition-colors whitespace-nowrap"
-              >
-                <Sparkles className="w-3.5 h-3.5" />
-                {isDeepDivingCluster ? "Analisando..." : "Aprofundar com IA"}
-              </button>
-              <button
-                type="button"
-                onClick={() => setShowTermControls((prev) => !prev)}
-                className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-slate-600 bg-slate-50 hover:bg-slate-100 border border-slate-200 rounded-lg transition-colors"
-              >
-                <span>Ajustar ou perguntar</span>
-                {showTermControls ? (
-                  <ChevronUp className="w-3.5 h-3.5" />
-                ) : (
-                  <ChevronDown className="w-3.5 h-3.5" />
-                )}
-              </button>
+              {!readOnly && (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => onDeepDiveCluster(selectedCluster)}
+                    disabled={isDeepDivingCluster}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-white bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 rounded-lg transition-colors whitespace-nowrap"
+                  >
+                    <Sparkles className="w-3.5 h-3.5" />
+                    {isDeepDivingCluster ? "Analisando..." : "Aprofundar com IA"}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setShowTermControls((prev) => !prev)}
+                    className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-slate-600 bg-slate-50 hover:bg-slate-100 border border-slate-200 rounded-lg transition-colors"
+                  >
+                    <span>Ajustar ou perguntar</span>
+                    {showTermControls ? (
+                      <ChevronUp className="w-3.5 h-3.5" />
+                    ) : (
+                      <ChevronDown className="w-3.5 h-3.5" />
+                    )}
+                  </button>
+                </>
+              )}
             </div>
           </div>
 
@@ -318,7 +324,7 @@ export const SynonymClusterInspector: React.FC<
           )}
 
           {/* Optional collapsible controls: ask AI a specific question about this term, rename, merge, or remove */}
-          {showTermControls && (
+          {!readOnly && showTermControls && (
             <div className="pt-4 border-t border-slate-100 space-y-4">
               <form
                 onSubmit={handleRunClusterDeepDive}
@@ -443,7 +449,7 @@ export const SynonymClusterInspector: React.FC<
                 </>
               )}
             </button>
-            {onOpenSaveAndExportModal && (
+            {!readOnly && onOpenSaveAndExportModal && (
               <button
                 type="button"
                 onClick={onOpenSaveAndExportModal}

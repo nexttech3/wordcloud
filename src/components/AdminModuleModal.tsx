@@ -21,11 +21,19 @@ interface AdminModuleModalProps {
   currentUser: AuthenticatedUser;
 }
 
+interface StorageStatusInfo {
+  backend: "firestore" | "sqlite";
+  projectId?: string;
+  databaseId?: string;
+  isCloudRun: boolean;
+}
+
 interface SecurityStatusInfo {
   robotsTxtBlocked: boolean;
   xRobotsTagNoIndex: boolean;
   metaRobotsNoIndex: boolean;
   hasEnvAdminConfigured: boolean;
+  storageStatus?: StorageStatusInfo;
 }
 
 interface GeminiConfigStatus {
@@ -333,7 +341,7 @@ export const AdminModuleModal: React.FC<AdminModuleModalProps> = ({
                 Módulo de Administração & Segurança de Publicação
               </h2>
               <p className="text-xs text-slate-500">
-                Gerenciamento de acessos (login/senha) da equipe Intercept Brasil e bloqueio de indexação no Google
+                Gerenciamento de acessos (login/senha) da equipe, persistência em nuvem e bloqueio de indexação
               </p>
             </div>
           </div>
@@ -373,7 +381,7 @@ export const AdminModuleModal: React.FC<AdminModuleModalProps> = ({
                 Configuração da API Gemini (GEMINI_API_KEY)
               </h3>
               <p className="text-[11px] text-slate-600 mt-0.5">
-                A chave fica salva apenas no banco SQLite do servidor (nunca é exposta ao navegador).
+                A chave fica salva apenas no banco do servidor (Firestore ou SQLite, nunca exposta ao navegador).
               </p>
             </div>
 
@@ -489,7 +497,7 @@ export const AdminModuleModal: React.FC<AdminModuleModalProps> = ({
             </a>
           </div>
 
-          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 text-xs">
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 text-xs">
             <div className="bg-white border border-emerald-200/80 rounded-lg p-3">
               <div className="font-semibold text-slate-900">/robots.txt</div>
               <div className="text-[11px] text-slate-600 mt-0.5 font-mono-tabular">
@@ -508,6 +516,23 @@ export const AdminModuleModal: React.FC<AdminModuleModalProps> = ({
                 {securityStatus?.hasEnvAdminConfigured
                   ? "ADMIN_PASSWORD ativa via Settings > Secrets"
                   : "Usando senha definida no 1º acesso (configure ADMIN_PASSWORD em Secrets para fixar)"}
+              </div>
+            </div>
+            <div className="bg-white border border-emerald-200/80 rounded-lg p-3">
+              <div className="font-semibold text-slate-900">Persistência de Dados</div>
+              <div className="text-[11px] mt-0.5">
+                {securityStatus?.storageStatus?.backend === "firestore" ? (
+                  <span className="inline-flex items-center gap-1 font-semibold text-emerald-800">
+                    Google Cloud Firestore — Pronto para Cloud Run
+                  </span>
+                ) : (
+                  <span className="inline-flex items-center gap-1 font-medium text-amber-800">
+                    SQLite Local — Fallback
+                    {securityStatus?.storageStatus?.isCloudRun
+                      ? " (configure roles/datastore.user para Firestore)"
+                      : ""}
+                  </span>
+                )}
               </div>
             </div>
           </div>

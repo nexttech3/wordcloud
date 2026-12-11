@@ -1,4 +1,4 @@
-import React, { lazy, Suspense, useEffect, useMemo, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AnalysisConfig,
   ClusterSubtheme,
@@ -17,21 +17,43 @@ import { WordCloudCanvas } from "./components/WordCloudCanvas";
 import { SynonymClusterInspector } from "./components/SynonymClusterInspector";
 import { AuthGateScreen, AuthenticatedUser } from "./components/AuthGateScreen";
 import { AdminModuleModal } from "./components/AdminModuleModal";
-import { SavedAnalysisRecord } from "./utils/analysisExport";
-
-const SavedAnalysesModal = lazy(() =>
-  import("./components/SavedAnalysesModal").then((m) => ({
-    default: m.SavedAnalysesModal,
-  }))
-);
+import {
+  ActiveSavedAnalysisMeta,
+  SaveAnalysisModal,
+} from "./components/SaveAnalysisModal";
+import { AnalysisLibraryView } from "./components/AnalysisLibraryView";
+import { SavedAnalysisViewer } from "./components/SavedAnalysisViewer";
+import {
+  SavedAnalysisRecord,
+  SavedAnalysisSummary,
+} from "./utils/analysisExport";
 import {
   AlertCircle,
   AlertTriangle,
   BookmarkCheck,
+  BookOpen,
   BrainCircuit,
+  LayoutDashboard,
   LogOut,
   Shield,
 } from "lucide-react";
+
+type WorkspaceView = "studio" | "library" | "viewer";
+
+function syncAnaliseQueryParam(analiseId: string | null): void {
+  if (typeof window === "undefined") return;
+  try {
+    const url = new URL(window.location.href);
+    if (analiseId) {
+      url.searchParams.set("analise", analiseId);
+    } else {
+      url.searchParams.delete("analise");
+    }
+    window.history.replaceState({}, "", url.toString());
+  } catch {
+    // Ignore history API errors
+  }
+}
 
 interface AiAnalysisState {
   clusters: WordCluster[];
@@ -61,8 +83,26 @@ export default function App() {
     "pedro.resende@tibinvestiga.com.br"
   );
   const [isAdminModalOpen, setIsAdminModalOpen] = useState<boolean>(false);
-  const [isSavedAnalysesModalOpen, setIsSavedAnalysesModalOpen] =
-    useState<boolean>(false);
+  const [isSaveModalOpen, setIsSaveModalOpen] = useState<boolean>(false);
+
+  // Shared Library & Dedicated Viewer State
+  const [activeView, setActiveView] = useState<WorkspaceView>("studio");
+  const [savedSummaries, setSavedSummaries] = useState<SavedAnalysisSummary[]>(
+    []
+  );
+  const [storageBackend, setStorageBackend] = useState<"firestore" | "sqlite">(
+    "sqlite"
+  );
+  const [isLoadingLibrary, setIsLoadingLibrary] = useState<boolean>(false);
+  const [libraryError, setLibraryError] = useState<string | null>(null);
+  const [viewingAnalysis, setViewingAnalysis] =
+    useState<SavedAnalysisRecord | null>(null);
+  const [openingAnalysisId, setOpeningAnalysisId] = useState<string | null>(
+    null
+  );
+  const [activeSavedMeta, setActiveSavedMeta] =
+    useState<ActiveSavedAnalysisMeta | null>(null);
+  const initialDeepLinkHandledRef = useRef<boolean>(false);
 
   useEffect(() => {
     let mounted = true;
@@ -118,7 +158,13 @@ export default function App() {
     setCurrentUser(null);
     setRequiresInitialSetup(false);
     setIsAdminModalOpen(false);
-    setIsSavedAnalysesModalOpen(false);
+    setIsSaveModalOpen(false);
+    setViewingAnalysis(null);
+    setSavedSummaries([]);
+    setActiveSavedMeta(null);
+    setActiveView("studio");
+    initialDeepLinkHandledRef.current = false;
+    syncAnaliseQueryParam(null);
   };
 
   const [corpusText, setCorpusText] = useState<string>("");
@@ -217,6 +263,7 @@ export default function App() {
   const handleChangeCorpusText = (newText: string) => {
     setCorpusText(newText);
     setAiAnalysisState(null);
+    setActiveSavedMeta(null);
     setSelectedClusterId(null);
     setAiError(null);
   };
@@ -224,6 +271,7 @@ export default function App() {
   const handleChangeUploadedCsv = (csv: UploadedCsvFile | null) => {
     setUploadedCsv(csv);
     setAiAnalysisState(null);
+    setActiveSavedMeta(null);
     setSelectedClusterId(null);
     setAiError(null);
   };
@@ -539,6 +587,7 @@ export default function App() {
               : "Pesquisa Aberta",
             truncatedForQualitative: Boolean(data.truncatedForQualitative),
           });
+          setActiveSavedMeta(null);
           setSelectedClusterId(mappedClusters[0]?.id || null);
           receivedFinalResult = true;
         }
@@ -590,6 +639,176 @@ export default function App() {
     }
   };
 
+  const fetchSavedSummaries = useCallback(async () => {
+    if (!currentUser) return;
+    setIsLoadingLibrary(true);
+    setLibraryError(null);
+    try {
+      const res = await fetch("/api/saved-analyses", {
+        credentials: "same-origin",
+        headers: authToken ? { Authorization: `Bearer ${authToken}` } : undefined,
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || data.error) {
+        throw new Error(
+          (data as { error?: string }).error ||
+            "Não foi possível carregar a Biblioteca de Análises."
+        );
+      }
+      setSavedSummaries(
+        Array.isArray(data.analyses)
+          ? (data.analyses as SavedAnalysisSummary[])
+          : []
+      );
+      if (
+        data.storageBackend === "firestore" ||
+        data.storageBackend === "sqlite"
+      ) {
+        setStorageBackend(data.storageBackend);
+      }
+    } catch (err: unknown) {
+      setLibraryError(
+        err instanceof Error
+          ? err.message
+          : "Erro ao carregar a Biblioteca de Análises."
+      );
+    } finally {
+      setIsLoadingLibrary(false);
+    }
+  }, [currentUser, authToken]);
+
+  const handleLoadSavedIntoStudio = useCallback(
+    (saved: SavedAnalysisRecord) => {
+      setAnalysisConfig((prev) => ({
+        ...prev,
+        surveyQuestion: saved.surveyQuestion || prev.surveyQuestion,
+      }));
+      if (saved.designConfig) {
+        setDesignConfig((prev) => ({
+          ...prev,
+          ...saved.designConfig,
+        }));
+      }
+      setAiAnalysisState({
+        clusters: saved.clusters,
+        analyticalReport: saved.analyticalReport,
+        executiveSummary: saved.executiveSummary,
+        step1Reflection: saved.step1Reflection ?? null,
+        interactionTraces: [],
+        baseInteractionId: null,
+        sourceMode: saved.sourceMode || "antigravity-sandbox",
+        totalWordsRaw: saved.totalWordsRaw,
+        totalConnectorsRemoved: saved.totalConnectorsRemoved,
+        totalRespondents: saved.totalRespondents,
+        sourceLabel: saved.sourceLabel || saved.title,
+      });
+      setActiveSavedMeta({
+        id: saved.id,
+        title: saved.title,
+        visibility: saved.visibility,
+        tags: saved.tags || [],
+        authorId: saved.authorId,
+      });
+      setSelectedClusterId(saved.clusters[0]?.id || null);
+      setActiveView("studio");
+      syncAnaliseQueryParam(null);
+    },
+    []
+  );
+
+  const openSavedAnalysisById = useCallback(
+    async (id: string, target: "viewer" | "studio") => {
+      if (!currentUser) return;
+      setOpeningAnalysisId(id);
+      setLibraryError(null);
+      try {
+        const res = await fetch(
+          `/api/saved-analyses/${encodeURIComponent(id)}`,
+          {
+            credentials: "same-origin",
+            headers: authToken
+              ? { Authorization: `Bearer ${authToken}` }
+              : undefined,
+          }
+        );
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok || data.error || !data.analysis) {
+          throw new Error(
+            (data as { error?: string }).error ||
+              "Análise não encontrada ou sem permissão de acesso."
+          );
+        }
+        const full = data.analysis as SavedAnalysisRecord;
+        if (target === "viewer") {
+          setViewingAnalysis(full);
+          setActiveView("viewer");
+          syncAnaliseQueryParam(full.id);
+        } else {
+          handleLoadSavedIntoStudio(full);
+        }
+      } catch (err: unknown) {
+        setLibraryError(
+          err instanceof Error
+            ? err.message
+            : "Não foi possível abrir a análise."
+        );
+        setActiveView("library");
+        syncAnaliseQueryParam(null);
+      } finally {
+        setOpeningAnalysisId(null);
+      }
+    },
+    [currentUser, authToken, handleLoadSavedIntoStudio]
+  );
+
+  const handleDeleteSavedAnalysis = useCallback(
+    async (id: string) => {
+      setLibraryError(null);
+      const res = await fetch(
+        `/api/saved-analyses/${encodeURIComponent(id)}`,
+        {
+          method: "DELETE",
+          credentials: "same-origin",
+          headers: authToken
+            ? { Authorization: `Bearer ${authToken}` }
+            : undefined,
+        }
+      );
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok && res.status !== 404) {
+        const msg =
+          (data as { error?: string }).error ||
+          "Sem permissão para excluir esta análise.";
+        setLibraryError(msg);
+        throw new Error(msg);
+      }
+      if (viewingAnalysis?.id === id) {
+        setViewingAnalysis(null);
+        setActiveView("library");
+        syncAnaliseQueryParam(null);
+      }
+      if (activeSavedMeta?.id === id) {
+        setActiveSavedMeta(null);
+      }
+      await fetchSavedSummaries();
+    },
+    [authToken, viewingAnalysis?.id, activeSavedMeta?.id, fetchSavedSummaries]
+  );
+
+  useEffect(() => {
+    if (!currentUser) return;
+    fetchSavedSummaries();
+    if (!initialDeepLinkHandledRef.current && typeof window !== "undefined") {
+      initialDeepLinkHandledRef.current = true;
+      const requestedId = new URLSearchParams(window.location.search).get(
+        "analise"
+      );
+      if (requestedId && requestedId.trim()) {
+        openSavedAnalysisById(requestedId.trim(), "viewer");
+      }
+    }
+  }, [currentUser?.id, fetchSavedSummaries, openSavedAnalysisById]);
+
   const totalMergedSynonymsCount = useMemo(
     () =>
       activeClusters.reduce(
@@ -624,29 +843,79 @@ export default function App() {
   return (
     <div className="min-h-screen flex flex-col bg-[#F8FAFC] text-slate-900">
       {/* Clean Minimal Top Bar */}
-      <header className="flex items-center justify-between gap-4 px-6 py-4 bg-white border-b border-slate-200 sticky top-0 z-30">
-        <div className="flex items-center gap-3">
-          <span className="text-lg font-bold tracking-tight text-slate-900 whitespace-nowrap shrink-0 font-display">
-            LéxicoNuvem
-          </span>
-          <span className="hidden md:inline text-xs text-slate-400">
-            · Inteligência em Questões Abertas (Agentes Antigravity)
-          </span>
+      <header className="flex flex-wrap items-center justify-between gap-4 px-6 py-3.5 bg-white border-b border-slate-200 sticky top-0 z-30">
+        <div className="flex items-center gap-4">
+          <div className="flex items-center gap-2.5">
+            <span className="text-lg font-bold tracking-tight text-slate-900 whitespace-nowrap shrink-0 font-display">
+              LéxicoNuvem
+            </span>
+            <span className="hidden xl:inline text-xs text-slate-400">
+              · Inteligência em Questões Abertas
+            </span>
+          </div>
+
+          <nav
+            aria-label="Navegação principal"
+            className="inline-flex items-center rounded-lg border border-slate-200 bg-slate-50 p-0.5"
+          >
+            <button
+              type="button"
+              onClick={() => {
+                setActiveView("studio");
+                syncAnaliseQueryParam(null);
+              }}
+              className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
+                activeView === "studio"
+                  ? "bg-white text-indigo-700 shadow-xs font-semibold"
+                  : "text-slate-600 hover:text-slate-900"
+              }`}
+            >
+              <LayoutDashboard className="w-3.5 h-3.5" />
+              Estúdio
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setActiveView("library");
+                syncAnaliseQueryParam(null);
+                fetchSavedSummaries();
+              }}
+              className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
+                activeView === "library" || activeView === "viewer"
+                  ? "bg-white text-indigo-700 shadow-xs font-semibold"
+                  : "text-slate-600 hover:text-slate-900"
+              }`}
+            >
+              <BookOpen className="w-3.5 h-3.5" />
+              Biblioteca
+              <span className="ml-0.5 px-1.5 py-0.2 rounded-full text-[10px] font-mono-tabular bg-indigo-100 text-indigo-800">
+                {savedSummaries.length}
+              </span>
+            </button>
+          </nav>
         </div>
 
-        <div className="flex items-center gap-2.5 shrink-0">
-          <span className="hidden sm:inline-block text-xs text-slate-500 font-mono-tabular">
+        <div className="flex flex-wrap items-center gap-2.5 shrink-0">
+          <span className="hidden lg:inline-block text-xs text-slate-500 font-mono-tabular">
             {currentUser.email}
           </span>
 
-          <button
-            type="button"
-            onClick={() => setIsSavedAnalysesModalOpen(true)}
-            className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold text-indigo-800 bg-indigo-50 border border-indigo-200 hover:bg-indigo-100 rounded-lg transition-colors whitespace-nowrap shrink-0"
-          >
-            <BookmarkCheck className="w-3.5 h-3.5 text-indigo-600" />
-            Salvar / Análises Salvas
-          </button>
+          {activeView === "studio" && (
+            <button
+              type="button"
+              onClick={() => setIsSaveModalOpen(true)}
+              disabled={!aiAnalysisState || activeClusters.length === 0}
+              title={
+                !aiAnalysisState || activeClusters.length === 0
+                  ? "Execute uma análise antes de salvar na Biblioteca"
+                  : "Salvar ou exportar esta análise"
+              }
+              className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold text-indigo-800 bg-indigo-50 border border-indigo-200 hover:bg-indigo-100 disabled:opacity-45 disabled:cursor-not-allowed rounded-lg transition-colors whitespace-nowrap shrink-0"
+            >
+              <BookmarkCheck className="w-3.5 h-3.5 text-indigo-600" />
+              {activeSavedMeta ? "Atualizar / Salvar" : "Salvar na Biblioteca"}
+            </button>
+          )}
 
           {currentUser.role === "admin" && (
             <button
@@ -659,18 +928,20 @@ export default function App() {
             </button>
           )}
 
-          <button
-            type="button"
-            onClick={handleRunDeepAiAnalysis}
-            disabled={isLoadingAi || !effectiveTextForAnalysis.trim()}
-            className="px-4 py-2 text-xs font-semibold text-white bg-indigo-600 rounded-lg hover:bg-indigo-700 disabled:opacity-50 transition-colors whitespace-nowrap shrink-0"
-          >
-            {isLoadingAi
-              ? "Executando Agentes..."
-              : uploadedCsv
-                ? `Analisar CSV (${uploadedCsv.fileName})`
-                : "Executar Análise com Agentes"}
-          </button>
+          {activeView === "studio" && (
+            <button
+              type="button"
+              onClick={handleRunDeepAiAnalysis}
+              disabled={isLoadingAi || !effectiveTextForAnalysis.trim()}
+              className="px-4 py-2 text-xs font-semibold text-white bg-indigo-600 rounded-lg hover:bg-indigo-700 disabled:opacity-50 transition-colors whitespace-nowrap shrink-0"
+            >
+              {isLoadingAi
+                ? "Executando Agentes..."
+                : uploadedCsv
+                  ? `Analisar CSV (${uploadedCsv.fileName})`
+                  : "Executar Análise com Agentes"}
+            </button>
+          )}
 
           <button
             type="button"
@@ -684,46 +955,46 @@ export default function App() {
         </div>
       </header>
 
-      {isSavedAnalysesModalOpen && (
-        <Suspense fallback={null}>
-          <SavedAnalysesModal
-            isOpen={isSavedAnalysesModalOpen}
-            onClose={() => setIsSavedAnalysesModalOpen(false)}
-            authToken={authToken}
-            currentUser={currentUser}
-            currentAnalysis={{
-              surveyQuestion: analysisConfig.surveyQuestion,
-              executiveSummary,
-              analyticalReport,
-              sourceLabel: displaySourceLabel,
-              totalWordsRaw: displayTotalWordsRaw,
-              totalConnectorsRemoved: displayTotalConnectorsRemoved,
-              totalRespondents: displayTotalRespondents,
-              clusters: activeClusters,
-            }}
-            onLoadSavedAnalysis={(saved: SavedAnalysisRecord) => {
-              setAnalysisConfig((prev) => ({
-                ...prev,
-                surveyQuestion: saved.surveyQuestion || prev.surveyQuestion,
-              }));
-              setAiAnalysisState({
-                clusters: saved.clusters,
-                analyticalReport: saved.analyticalReport,
-                executiveSummary: saved.executiveSummary,
-                step1Reflection: null,
-                interactionTraces: [],
-                baseInteractionId: null,
-                sourceMode: "interactions-2step",
-                totalWordsRaw: saved.totalWordsRaw,
-                totalConnectorsRemoved: saved.totalConnectorsRemoved,
-                totalRespondents: saved.totalRespondents,
-                sourceLabel: saved.sourceLabel || saved.title,
-              });
-              setSelectedClusterId(saved.clusters[0]?.id || null);
-            }}
-          />
-        </Suspense>
-      )}
+      <SaveAnalysisModal
+        isOpen={isSaveModalOpen}
+        onClose={() => setIsSaveModalOpen(false)}
+        authToken={authToken}
+        currentUser={currentUser}
+        activeSavedMeta={activeSavedMeta}
+        currentAnalysis={{
+          surveyQuestion: analysisConfig.surveyQuestion,
+          executiveSummary,
+          analyticalReport,
+          sourceLabel: displaySourceLabel,
+          totalWordsRaw: displayTotalWordsRaw,
+          totalConnectorsRemoved: displayTotalConnectorsRemoved,
+          totalRespondents: displayTotalRespondents,
+          clusters: activeClusters,
+          designConfig,
+          step1Reflection,
+          sourceMode,
+        }}
+        onSavedSuccess={(saved) => {
+          setActiveSavedMeta({
+            id: saved.id,
+            title: saved.title,
+            visibility: saved.visibility,
+            tags: saved.tags || [],
+            authorId: saved.authorId,
+          });
+          fetchSavedSummaries();
+        }}
+        onGoToLibrary={() => {
+          setActiveView("library");
+          syncAnaliseQueryParam(null);
+          fetchSavedSummaries();
+        }}
+        onViewSavedAnalysis={(saved) => {
+          setViewingAnalysis(saved);
+          setActiveView("viewer");
+          syncAnaliseQueryParam(saved.id);
+        }}
+      />
 
       {currentUser.role === "admin" && (
         <AdminModuleModal
@@ -736,7 +1007,40 @@ export default function App() {
 
       {/* Main Content Container */}
       <main className="flex-1 max-w-[1440px] w-full mx-auto px-6 py-6 space-y-6">
-        {/* Executive Header & Quantitative KPI Strip */}
+        {activeView === "library" ? (
+          <AnalysisLibraryView
+            summaries={savedSummaries}
+            isLoading={isLoadingLibrary}
+            errorMsg={libraryError}
+            storageBackend={storageBackend}
+            currentUser={currentUser}
+            openingAnalysisId={openingAnalysisId}
+            onRefresh={fetchSavedSummaries}
+            onNewAnalysis={() => {
+              setActiveSavedMeta(null);
+              setActiveView("studio");
+              syncAnaliseQueryParam(null);
+            }}
+            onViewAnalysis={(id) => openSavedAnalysisById(id, "viewer")}
+            onEditAnalysis={(id) => openSavedAnalysisById(id, "studio")}
+            onDeleteAnalysis={handleDeleteSavedAnalysis}
+          />
+        ) : activeView === "viewer" && viewingAnalysis ? (
+          <SavedAnalysisViewer
+            key={viewingAnalysis.id}
+            analysis={viewingAnalysis}
+            currentUser={currentUser}
+            onBackToLibrary={() => {
+              setActiveView("library");
+              syncAnaliseQueryParam(null);
+              fetchSavedSummaries();
+            }}
+            onOpenInStudio={handleLoadSavedIntoStudio}
+            onDeleteAnalysis={handleDeleteSavedAnalysis}
+          />
+        ) : (
+          <>
+            {/* Executive Header & Quantitative KPI Strip */}
         <div className="border-b border-slate-200 pb-5 flex flex-col lg:flex-row lg:items-end justify-between gap-6">
           <div className="max-w-2xl">
             <div className="flex flex-wrap items-center gap-2 text-xs text-slate-500 mb-1.5">
@@ -920,13 +1224,13 @@ export default function App() {
                 step1Reflection={step1Reflection}
                 interactionTraces={interactionTraces}
                 sourceMode={sourceMode}
-                onOpenSaveAndExportModal={() =>
-                  setIsSavedAnalysesModalOpen(true)
-                }
+                onOpenSaveAndExportModal={() => setIsSaveModalOpen(true)}
               />
             )}
           </div>
         </div>
+          </>
+        )}
       </main>
 
       {/* Clean Minimal Footer */}
