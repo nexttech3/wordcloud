@@ -26,19 +26,12 @@ export interface PalettePreset {
 export const PALETTE_PRESETS: PalettePreset[] = [
   {
     id: "editorial-indigo",
-    name: "Editorial Índigo (Intercept)",
+    name: "Editorial Índigo",
     background: "#FFFFFF",
     surfaceBorder: "#E2E8F0",
     isDark: false,
     colors: ["#1E1B4B", "#4338CA", "#0F766E", "#B45309", "#334155", "#9A3412"],
-    categoryColors: {
-      "Poder, Justiça & Política": "#1E1B4B",
-      "Direitos Humanos & Segurança": "#9A3412",
-      "Meio Ambiente & Clima": "#0F766E",
-      "Jornalismo & Formatos": "#4338CA",
-      "Tecnologia & Desinformação": "#B45309",
-      "Temas Estratégicos": "#334155",
-    },
+    categoryColors: {},
   },
   {
     id: "lusitano-terracotta",
@@ -47,14 +40,7 @@ export const PALETTE_PRESETS: PalettePreset[] = [
     surfaceBorder: "#E7E2DA",
     isDark: false,
     colors: ["#1E3A8A", "#9A3412", "#1D4ED8", "#C2410C", "#1E293B", "#0F766E"],
-    categoryColors: {
-      "Poder, Justiça & Política": "#1E3A8A",
-      "Direitos Humanos & Segurança": "#9A3412",
-      "Meio Ambiente & Clima": "#0F766E",
-      "Jornalismo & Formatos": "#1D4ED8",
-      "Tecnologia & Desinformação": "#C2410C",
-      "Temas Estratégicos": "#334155",
-    },
+    categoryColors: {},
   },
   {
     id: "floresta-amazonica",
@@ -63,14 +49,7 @@ export const PALETTE_PRESETS: PalettePreset[] = [
     surfaceBorder: "#D1E2D9",
     isDark: false,
     colors: ["#064E3B", "#047857", "#0F766E", "#1E293B", "#15803D", "#B45309"],
-    categoryColors: {
-      "Poder, Justiça & Política": "#064E3B",
-      "Direitos Humanos & Segurança": "#B45309",
-      "Meio Ambiente & Clima": "#047857",
-      "Jornalismo & Formatos": "#0F766E",
-      "Tecnologia & Desinformação": "#1E293B",
-      "Temas Estratégicos": "#334155",
-    },
+    categoryColors: {},
   },
   {
     id: "executivo-monocromatico",
@@ -79,14 +58,7 @@ export const PALETTE_PRESETS: PalettePreset[] = [
     surfaceBorder: "#E2E8F0",
     isDark: false,
     colors: ["#090D16", "#1E293B", "#334155", "#475569", "#0F172A", "#64748B"],
-    categoryColors: {
-      "Poder, Justiça & Política": "#090D16",
-      "Direitos Humanos & Segurança": "#1E293B",
-      "Meio Ambiente & Clima": "#0F172A",
-      "Jornalismo & Formatos": "#334155",
-      "Tecnologia & Desinformação": "#475569",
-      "Temas Estratégicos": "#64748B",
-    },
+    categoryColors: {},
   },
   {
     id: "oceano-atlantico",
@@ -95,14 +67,7 @@ export const PALETTE_PRESETS: PalettePreset[] = [
     surfaceBorder: "#E2E8F0",
     isDark: false,
     colors: ["#0C4A6E", "#0369A1", "#0284C7", "#1E3A8A", "#0F766E", "#334155"],
-    categoryColors: {
-      "Poder, Justiça & Política": "#0C4A6E",
-      "Direitos Humanos & Segurança": "#1E3A8A",
-      "Meio Ambiente & Clima": "#0F766E",
-      "Jornalismo & Formatos": "#0284C7",
-      "Tecnologia & Desinformação": "#0369A1",
-      "Temas Estratégicos": "#334155",
-    },
+    categoryColors: {},
   },
   {
     id: "noite-contraste",
@@ -111,14 +76,7 @@ export const PALETTE_PRESETS: PalettePreset[] = [
     surfaceBorder: "#1E293B",
     isDark: true,
     colors: ["#F8FAFC", "#818CF8", "#38BDF8", "#34D399", "#FBBF24", "#CBD5E1"],
-    categoryColors: {
-      "Poder, Justiça & Política": "#F8FAFC",
-      "Direitos Humanos & Segurança": "#FBBF24",
-      "Meio Ambiente & Clima": "#34D399",
-      "Jornalismo & Formatos": "#38BDF8",
-      "Tecnologia & Desinformação": "#818CF8",
-      "Temas Estratégicos": "#CBD5E1",
-    },
+    categoryColors: {},
   },
 ];
 

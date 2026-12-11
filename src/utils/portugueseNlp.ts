@@ -38,6 +38,8 @@ export interface WordCluster {
 
 export interface InteractionStepTrace {
   phase:
+    | "stage1-agents"
+    | "stage2-classifier"
     | "step1-reflection"
     | "step2-structuring"
     | "step3-report"
@@ -49,6 +51,13 @@ export interface InteractionStepTrace {
   stepType: string;
   title: string;
   detail: string;
+}
+
+export interface CorpusStats {
+  totalWordsRaw: number;
+  totalConnectorsRemoved: number;
+  totalRespondents: number;
+  removedConnectorsTop: { word: string; count: number }[];
 }
 
 export interface CorpusAnalysisResult {
@@ -160,6 +169,14 @@ export const PT_CONNECTORS: ReadonlySet<string> = new Set([
   "querer", "quer", "querem", "quis", "querendo", "gostaria",
   "precisar", "precisa", "precisam", "precisamos",
   "especialmente", "muitas", "muitos", "outro", "outra", "além",
+  // Muletas e palavras genéricas comuns em pesquisas abertas
+  "etc", "grande", "grandes", "maior", "maiores", "menor", "menores",
+  "tema", "temas", "questão", "questao", "questões", "questoes",
+  "relação", "relacao", "relações", "relacoes", "pessoa", "pessoas",
+  "assunto", "assuntos", "problema", "problemas", "situação", "situacao",
+  "sobretudo", "principalmente", "basicamente", "realmente", "atualmente",
+  "geralmente", "exemplo", "exemplos", "caso", "casos", "ligado", "ligada",
+  "ligados", "ligadas", "avanço", "avanco", "diante", "frente", "cerca",
 ]);
 
 export function stripAccents(str: string): string {
@@ -201,194 +218,365 @@ export function formatTitleCasePt(word: string): string {
   return word.charAt(0).toUpperCase() + word.slice(1);
 }
 
-export function inferCategory(canonical: string): string {
-  const norm = stripAccents(canonical.toLowerCase());
-  if (
-    /ambient|amazon|desmat|garimp|clim|queimad|agroneg|ecolog|sustent|florest|cerrad/.test(
-      norm
-    )
-  ) {
-    return "Meio Ambiente & Clima";
+function formatPhraseTitleCasePt(phrase: string): string {
+  return phrase
+    .split(/\s+/)
+    .filter(Boolean)
+    .map((part) => formatTitleCasePt(part))
+    .join(" ");
+}
+
+const TOKEN_MATCH_REGEX = /[A-Za-zÀ-ÖØ-öø-ÿ]{2,}(?:-[A-Za-zÀ-ÖØ-öø-ÿ]{2,})?/g;
+
+export function isPortugueseStopword(word: string): boolean {
+  const lower = word.toLowerCase().trim();
+  if (!lower) return true;
+  const noAccent = stripAccents(lower);
+  return PT_CONNECTORS.has(lower) || PT_CONNECTORS.has(noAccent);
+}
+
+export function sentenceMatchesWords(
+  sentence: string,
+  targetWords: string[]
+): boolean {
+  const tokens = sentence.match(TOKEN_MATCH_REGEX);
+  if (!tokens || tokens.length === 0) return false;
+  const stemSet = new Set(tokens.map((t) => normalizePortugueseStem(t)));
+
+  for (const rawTarget of targetWords) {
+    const parts = rawTarget.match(TOKEN_MATCH_REGEX);
+    if (!parts || parts.length === 0) continue;
+    if (parts.every((p) => stemSet.has(normalizePortugueseStem(p)))) {
+      return true;
+    }
   }
-  if (
-    /polic|milic|seguranc|violenc|direit|human|perifer|racism|letalidad|estado/.test(
-      norm
-    )
-  ) {
-    return "Direitos Humanos & Segurança";
-  }
-  if (
-    /corrup|orcament|emend|congress|judiciar|justic|politic|govern|transparenc|democrac|brasili/.test(
-      norm
-    )
-  ) {
-    return "Poder, Justiça & Política";
-  }
-  if (
-    /jornalism|investig|reportag|apurac|independ|midi|imprens|font|denunc|format|podcast|video|newsletter|assinat|apoi/.test(
-      norm
-    )
-  ) {
-    return "Jornalismo & Formatos";
-  }
-  if (
-    /rede|algoritm|fake|desinform|plataform|tech|digital|extrem/.test(norm)
-  ) {
-    return "Tecnologia & Desinformação";
-  }
-  return "Temas Estratégicos";
+  return false;
+}
+
+export function inferCategory(_canonical: string): string {
+  return "Sem classificação";
 }
 
 /**
- * Extracts qualitative nuances, internal sub-themes (e.g. Povos Indígenas, Agronegócio, Garimpo,
- * Crime Organizado/Milícias, Letalidade Policial, Orçamento), and cross-associated themes from
- * the reader sentences mentioning a given cluster.
+ * Computes strictly factual raw counts (words, connectors removed, respondent rows)
+ * without generating any fixed themes, categories, or synthetic analytical prose.
+ */
+export function computeCorpusStats(
+  text: string,
+  customStopwords: string[] = [],
+  minWordLength = 3
+): CorpusStats {
+  const customStopSet = new Set(
+    customStopwords
+      .map((w) => stripAccents(w.toLowerCase().trim()))
+      .filter(Boolean)
+  );
+
+  const trimmedText = text.trim();
+  const responses = trimmedText
+    ? (/\n\s*\n/.test(trimmedText)
+        ? trimmedText.split(/\n\s*\n+/)
+        : trimmedText.split(/\n+/)
+      )
+        .map((r) => r.trim())
+        .filter((r) => r.length > 1)
+    : [];
+
+  let totalWordsRaw = 0;
+  let totalConnectorsRemoved = 0;
+  const connectorCounts = new Map<string, number>();
+
+  for (const respText of responses) {
+    const respTokens = respText.match(TOKEN_MATCH_REGEX) || [];
+    totalWordsRaw += respTokens.length;
+
+    for (const rawToken of respTokens) {
+      const lowerOrig = rawToken.toLowerCase();
+      const normNoAccent = stripAccents(lowerOrig);
+
+      if (
+        PT_CONNECTORS.has(lowerOrig) ||
+        PT_CONNECTORS.has(normNoAccent) ||
+        customStopSet.has(lowerOrig) ||
+        customStopSet.has(normNoAccent) ||
+        lowerOrig.length < minWordLength
+      ) {
+        totalConnectorsRemoved++;
+        if (lowerOrig.length >= 2) {
+          connectorCounts.set(
+            lowerOrig,
+            (connectorCounts.get(lowerOrig) || 0) + 1
+          );
+        }
+      }
+    }
+  }
+
+  const removedConnectorsTop = Array.from(connectorCounts.entries())
+    .map(([word, count]) => ({ word, count }))
+    .sort((a, b) => b.count - a.count)
+    .slice(0, 18);
+
+  return {
+    totalWordsRaw,
+    totalConnectorsRemoved,
+    totalRespondents: responses.length,
+    removedConnectorsTop,
+  };
+}
+
+/**
+ * Extracts data-driven co-occurring sub-themes, factual nuances, and associated terms
+ * directly from the sentences mentioning a given cluster (without hardcoded domain templates).
  */
 export function extractContextualNuancesForCluster(
   canonical: string,
   category: string,
   matchingSentences: string[],
-  _allSentences: string[] = []
+  _allSentences: string[] = [],
+  excludeWords: string[] = []
 ): {
   nuances: string[];
   subthemes: ClusterSubtheme[];
   associatedThemes: string[];
   strategicExplanation: string;
 } {
-  const pool = matchingSentences;
-  const combinedNorm = stripAccents(pool.join(" ").toLowerCase());
-
-  const subthemes: ClusterSubtheme[] = [];
-  const nuances: string[] = [];
-  const associated = new Set<string>();
-
-  const facetRules: {
-    pattern: RegExp;
-    label: string;
-    description: string;
-    nuance: string;
-    relatedTheme: string;
-  }[] = [
-    {
-      pattern: /indigen|demarcac|aldei|originari|territori/,
-      label: "Povos Indígenas & Territórios",
-      description:
-        "Menções diretas à proteção de terras indígenas, demarcação e violência contra lideranças.",
-      nuance:
-        "Leitores conectam este tema diretamente à defesa dos povos originários e à invasão de terras demarcadas.",
-      relatedTheme: "Demarcação & Povos Originários",
-    },
-    {
-      pattern: /agroneg|agro|latifund|soja|pecuaria|agrotox|ruralist/,
-      label: "Pressão do Agronegócio & Bancada Ruralista",
-      description:
-        "Associação com expansão da fronteira agrícola, lobby político e uso de agrotóxicos.",
-      nuance:
-        "Forte cobrança para investigar o financiamento e o lobby do agronegócio sobre órgãos de fiscalização ambiental.",
-      relatedTheme: "Agronegócio & Lobby Político",
-    },
-    {
-      pattern: /garimp|minerac|mercuri|madeir|desmat|queimad|amazon|cerrad/,
-      label: "Garimpo Ilegal, Desmatamento & Biomas",
-      description:
-        "Foco em cadeias financeiras do crime ambiental na Amazônia e no Cerrado.",
-      nuance:
-        "Demanda por rastrear quem financia o garimpo ilegal, grilagem e destruição da Amazônia e do Cerrado.",
-      relatedTheme: "Crime Ambiental & Amazônia",
-    },
-    {
-      pattern: /milic|crime|faccao|faccoes|trafic|organizado|lavagem/,
-      label: "Crime Organizado & Infiltração de Milícias",
-      description:
-        "Conexão entre grupos paramilitares, controle territorial e infiltração em estruturas de Estado.",
-      nuance:
-        "Preocupação com a simbiose entre milícias, crime organizado e agentes públicos/políticos locais.",
-      relatedTheme: "Milícias & Controle Territorial",
-    },
-    {
-      pattern: /polic|letalidad|chacin|perifer|abordag|camera|abuso|violenc/,
-      label: "Letalidade Policial & Direitos nas Periferias",
-      description:
-        "Denúncias de operações letais, ausência de câmeras corporais e impunidade em favelas.",
-      nuance:
-        "Ênfase no impacto humano nas periferias, omissão do Ministério Público e controle externo das polícias.",
-      relatedTheme: "Violência de Estado & Periferia",
-    },
-    {
-      pattern: /orcament|emend|pix|congress|deputad|senad|lobby|corrup|verba/,
-      label: "Orçamento Secreto, Emendas & Congresso",
-      description:
-        "Rastreamento de verbas públicas, emendas parlamentares sem transparência e desvios.",
-      nuance:
-        "Leitores pedem jornalismo de dados focado no destino das emendas parlamentares e captura do orçamento público.",
-      relatedTheme: "Transparência & Orçamento Público",
-    },
-    {
-      pattern: /algoritm|rede|fake|desinform|big tech|plataform|extrem|odio/,
-      label: "Plataformas Digitais, Algoritmos & Extrema-Direita",
-      description:
-        "Monetização da desinformação, radicalização algorítmica e financiamento de redes de ódio.",
-      nuance:
-        "Cobrança por investigar o ecossistema financeiro por trás de campanhas de desinformação e ataques coordenados.",
-      relatedTheme: "Big Techs & Desinformação",
-    },
-    {
-      pattern: /podcast|video|documentar|newsletter|audio|curt|redes|formato/,
-      label: "Formatos Multimídia & Distribuição Editorial",
-      description:
-        "Preferências sobre profundidade das reportagens versus formatos em vídeo, áudio e sínteses.",
-      nuance:
-        "Equilíbrio entre manter furos investigativos densos e criar formatos acessíveis para furar a bolha.",
-      relatedTheme: "Formatos & Alcance Editorial",
-    },
-  ];
-
-  for (const rule of facetRules) {
-    const matches = pool.filter((s) =>
-      rule.pattern.test(stripAccents(s.toLowerCase()))
-    );
-    if (matches.length > 0 || rule.pattern.test( combinedNorm )) {
-      const count = Math.max(1, matches.length);
-      subthemes.push({
-        label: rule.label,
-        weightLabel: `${count} ${count === 1 ? "menção direta" : "menções diretas"}`,
-        description: rule.description,
-      });
-      nuances.push(rule.nuance);
-      associated.add(rule.relatedTheme);
-    }
-  }
-
-  if (subthemes.length === 0) {
-    subthemes.push({
-      label: `Foco Central em ${canonical}`,
-      weightLabel: `${Math.max(1, matchingSentences.length)} trechos`,
-      description: `Recorrência direta dentro do eixo "${category}" nas respostas abertas dos leitores.`,
-    });
-    nuances.push(
-      `Termo acionado pelos leitores como prioridade editorial dentro do eixo ${category}.`
-    );
+  const totalMatches = matchingSentences.length;
+  if (totalMatches === 0) {
     return {
-      nuances,
-      subthemes,
+      nuances: [
+        `Termo contabilizado na pré-contagem dentro do eixo ${category} sem trechos completos correspondentes.`,
+      ],
+      subthemes: [
+        {
+          label: `Foco em ${canonical}`,
+          weightLabel: "0 trechos",
+          description:
+            "Execute a análise com IA para interpretar este conceito a partir das respostas.",
+        },
+      ],
       associatedThemes: [],
-      strategicExplanation:
-        matchingSentences.length > 0
-          ? `Nas respostas da pesquisa, o conceito "${canonical}" (eixo ${category}) aparece diretamente nas falas dos leitores sem subtemas pré-mapeados localmente; clique em "Aprofundar explicação com IA" para mapear nuances específicas.`
-          : `O conceito "${canonical}" (eixo ${category}) foi contabilizado na pré-contagem sem frases completas correspondentes no filtro local. Execute os agentes de IA para análise contextual aprofundada.`,
+      strategicExplanation: `O conceito "${canonical}" (eixo ${category}) foi contabilizado na pré-contagem sem frases completas correspondentes no filtro local. Execute os agentes de IA para análise contextual aprofundada.`,
     };
   }
 
+  const excludedStems = new Set<string>();
+  for (const src of [canonical, ...excludeWords]) {
+    const parts = src.match(TOKEN_MATCH_REGEX) || [];
+    for (const p of parts) {
+      excludedStems.add(normalizePortugueseStem(p));
+    }
+  }
+
+  interface CoocEntry {
+    key: string;
+    isBigram: boolean;
+    stems: string[];
+    count: number;
+    surfaceCounts: Map<string, number>;
+    sampleQuote: string;
+  }
+
+  const coocMap = new Map<string, CoocEntry>();
+
+  const recordCooc = (
+    key: string,
+    isBigram: boolean,
+    stems: string[],
+    surface: string,
+    quote: string,
+    seenInSentence: Set<string>
+  ) => {
+    if (seenInSentence.has(key)) return;
+    seenInSentence.add(key);
+
+    let entry = coocMap.get(key);
+    if (!entry) {
+      const compactQuote =
+        quote.length > 140 ? quote.slice(0, 137) + "..." : quote;
+      entry = {
+        key,
+        isBigram,
+        stems,
+        count: 0,
+        surfaceCounts: new Map<string, number>(),
+        sampleQuote: compactQuote,
+      };
+      coocMap.set(key, entry);
+    }
+    entry.count += 1;
+    const lowerSurface = surface.toLowerCase();
+    entry.surfaceCounts.set(
+      lowerSurface,
+      (entry.surfaceCounts.get(lowerSurface) || 0) + 1
+    );
+  };
+
+  for (const sentence of matchingSentences) {
+    const seenInSentence = new Set<string>();
+    const tokensWithPos: {
+      raw: string;
+      stem: string;
+      start: number;
+      end: number;
+      valid: boolean;
+    }[] = [];
+
+    for (const m of sentence.matchAll(TOKEN_MATCH_REGEX)) {
+      const raw = m[0];
+      const start = m.index ?? 0;
+      const end = start + raw.length;
+      const stem = normalizePortugueseStem(raw);
+      const valid =
+        raw.length >= 3 &&
+        !isPortugueseStopword(raw) &&
+        !excludedStems.has(stem);
+      tokensWithPos.push({ raw, stem, start, end, valid });
+    }
+
+    for (let i = 0; i < tokensWithPos.length; i++) {
+      const curr = tokensWithPos[i];
+      if (!curr.valid) continue;
+
+      recordCooc(
+        `uni:${curr.stem}`,
+        false,
+        [curr.stem],
+        curr.raw,
+        sentence,
+        seenInSentence
+      );
+
+      if (i > 0) {
+        const prev = tokensWithPos[i - 1];
+        if (prev.valid && prev.stem !== curr.stem) {
+          const gap = sentence.slice(prev.end, curr.start);
+          if (/^\s+$/.test(gap)) {
+            recordCooc(
+              `bi:${prev.stem} ${curr.stem}`,
+              true,
+              [prev.stem, curr.stem],
+              `${prev.raw} ${curr.raw}`,
+              sentence,
+              seenInSentence
+            );
+          }
+        }
+      }
+    }
+  }
+
+  const allEntries = Array.from(coocMap.values());
+  if (allEntries.length === 0) {
+    return {
+      nuances: [
+        `Menções a "${canonical}" aparecem de forma isolada nos trechos analisados.`,
+      ],
+      subthemes: [
+        {
+          label: `Foco Central em ${canonical}`,
+          weightLabel: `${totalMatches} ${totalMatches === 1 ? "trecho" : "trechos"}`,
+          description: `Recorrência direta dentro do eixo "${category}" sem termos coocorrentes frequentes.`,
+        },
+      ],
+      associatedThemes: [],
+      strategicExplanation: `Nos ${totalMatches} ${totalMatches === 1 ? "trecho" : "trechos"} com "${canonical}" (eixo ${category}), o termo aparece sem coocorrências secundárias relevantes na pré-contagem local. Clique em "Aprofundar com IA" para síntese qualitativa.`,
+    };
+  }
+
+  const minThreshold =
+    totalMatches >= 15
+      ? Math.max(2, Math.ceil(totalMatches * 0.04))
+      : totalMatches >= 4
+        ? 2
+        : 1;
+
+  let filtered = allEntries.filter((e) => e.count >= minThreshold);
+  if (filtered.length < 3 && totalMatches >= 4) {
+    filtered = allEntries.filter((e) => e.count >= 2);
+  }
+  if (filtered.length === 0) {
+    filtered = allEntries;
+  }
+
+  filtered.sort(
+    (a, b) =>
+      b.count - a.count ||
+      Number(b.isBigram) - Number(a.isBigram) ||
+      a.key.localeCompare(b.key)
+  );
+
+  // Deduplicate unigrams already covered by a higher-ranked bigram
+  const coveredStems = new Set<string>();
+  const topCandidates: {
+    label: string;
+    count: number;
+    pct: number;
+    sampleQuote: string;
+  }[] = [];
+
+  for (const entry of filtered) {
+    if (!entry.isBigram && coveredStems.has(entry.stems[0])) {
+      continue;
+    }
+
+    let bestSurface = entry.stems.join(" ");
+    let bestSurfaceCount = -1;
+    for (const [surface, c] of entry.surfaceCounts.entries()) {
+      if (c > bestSurfaceCount) {
+        bestSurfaceCount = c;
+        bestSurface = surface;
+      }
+    }
+
+    if (entry.isBigram) {
+      entry.stems.forEach((s) => coveredStems.add(s));
+    }
+
+    const pct = Math.round((entry.count / totalMatches) * 1000) / 10;
+    topCandidates.push({
+      label: formatPhraseTitleCasePt(bestSurface),
+      count: entry.count,
+      pct,
+      sampleQuote: entry.sampleQuote,
+    });
+
+    if (topCandidates.length >= 6) break;
+  }
+
+  const subthemes: ClusterSubtheme[] = topCandidates.slice(0, 4).map((item) => ({
+    label: item.label,
+    weightLabel:
+      totalMatches === 1
+        ? "1 trecho"
+        : `${item.count} de ${totalMatches} trechos (${item.pct}%)`,
+    description: `Exemplo nas respostas: "${item.sampleQuote}"`,
+  }));
+
+  const associatedThemes = topCandidates.slice(0, 5).map((item) => item.label);
+
+  const nuances = topCandidates.slice(0, 3).map((item) =>
+    totalMatches === 1
+      ? `No trecho com "${canonical}", o termo aparece ligado diretamente a "${item.label}".`
+      : `Em ${item.pct}% dos trechos com "${canonical}" (${item.count} de ${totalMatches}), o termo coocorre com "${item.label}".`
+  );
+
+  const topSummaryList = topCandidates
+    .slice(0, 4)
+    .map((item) =>
+      totalMatches > 1
+        ? `${item.label} (${item.count}x · ${item.pct}%)`
+        : item.label
+    )
+    .join(", ");
+
+  const strategicExplanation = `Nos ${totalMatches} ${totalMatches === 1 ? "trecho que menciona" : "trechos que mencionam"} "${canonical}" (eixo ${category}), os termos mais associados nas respostas são: ${topSummaryList}. (Pré-contagem estatística local — clique em "Aprofundar com IA" ou "Executar Análise Completa" para a interpretação qualitativa.)`;
+
   return {
-    nuances: nuances.slice(0, 4),
-    subthemes: subthemes.slice(0, 4),
-    associatedThemes: Array.from(associated).slice(0, 4),
-    strategicExplanation: [
-      `Nas respostas da pesquisa, o conceito "${canonical}" (eixo ${category}) aparece associado a ${subthemes
-        .map((s) => s.label.toLowerCase())
-        .join(", ")}.`,
-      ...nuances.slice(0, 2),
-    ].join(" "),
+    nuances,
+    subthemes,
+    associatedThemes,
+    strategicExplanation,
   };
 }
 
@@ -421,21 +609,10 @@ export function buildGeneralStrategicFindings(
       )
     ).slice(0, 4);
 
-    let recommendation =
-      "Priorizar pautas investigativas que conectem as denúncias pontuais aos financiadores e estruturas de poder.";
-    if (axisTitle.includes("Ambiente")) {
-      recommendation =
-        "Cruzar dados de desmatamento e garimpo com invasão de terras indígenas e financiamento do agronegócio.";
-    } else if (axisTitle.includes("Direitos") || axisTitle.includes("Segurança")) {
-      recommendation =
-        "Investigar a relação entre letalidade policial nas periferias, expansão de milícias e omissão de órgãos de controle.";
-    } else if (axisTitle.includes("Poder") || axisTitle.includes("Política")) {
-      recommendation =
-        "Rastrear a execução de emendas parlamentares, lobby no Congresso e decisões do sistema de Justiça.";
-    } else if (axisTitle.includes("Jornalismo") || axisTitle.includes("Formatos")) {
-      recommendation =
-        "Combinar grandes reportagens investigativas em texto com versões em vídeo curto, podcast e newsletters explicativas.";
-    }
+    const recommendation =
+      subthemeLabels.length > 0
+        ? `investigar os vínculos entre ${subthemeLabels.slice(0, 3).join(", ")} dentro do eixo ${axisTitle}.`
+        : `aprofundar com os agentes de IA as demandas reunidas em ${topTerms.join(", ")}.`;
 
     findings.push({
       axisTitle,
@@ -527,6 +704,14 @@ export function analyzePortugueseCorpus(
     .map((s) => s.trim())
     .filter((s) => s.length > 15);
 
+  const sentenceTokenIndex = sentences.map((s) => {
+    const tokens = s.match(TOKEN_MATCH_REGEX) || [];
+    return {
+      text: s,
+      stems: new Set(tokens.map((t) => normalizePortugueseStem(t))),
+    };
+  });
+
   let totalWordsRaw = 0;
   let totalConnectorsRemoved = 0;
   const connectorCounts = new Map<string, number>();
@@ -612,11 +797,9 @@ export function analyzePortugueseCorpus(
     const category = inferCategory(topWord);
 
     const matchingSentences: string[] = [];
-    const topVariantStrings = sortedVariants.slice(0, 4).map((v) => v.word);
-    for (const s of sentences) {
-      const sLower = s.toLowerCase();
-      if (topVariantStrings.some((v) => sLower.includes(v))) {
-        matchingSentences.push(s);
+    for (const sEntry of sentenceTokenIndex) {
+      if (sEntry.stems.has(stemKey)) {
+        matchingSentences.push(sEntry.text);
       }
     }
 
@@ -628,7 +811,8 @@ export function analyzePortugueseCorpus(
       canonical,
       category,
       matchingSentences,
-      sentences
+      sentences,
+      sortedVariants.map((v) => v.word)
     );
 
     allClusters.push({

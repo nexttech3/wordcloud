@@ -88,6 +88,12 @@ function ensurePersistenceSchema(db: DatabaseSync): void {
 
     CREATE INDEX IF NOT EXISTS idx_saved_analyses_updated_at
       ON saved_analyses(updated_at DESC);
+
+    CREATE TABLE IF NOT EXISTS app_settings (
+      key TEXT PRIMARY KEY,
+      value TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
   `);
 }
 
@@ -763,5 +769,130 @@ export class SlidingWindowRateLimiter {
 
   public reset(key: string): void {
     this.hits.delete(key);
+  }
+}
+
+export function maskApiKey(rawKey: string): string {
+  const trimmed = (rawKey || "").trim();
+  if (!trimmed) return "";
+  if (trimmed.length < 10) return "••••";
+  return `${trimmed.slice(0, 4)}••••${trimmed.slice(-4)}`;
+}
+
+export interface GeminiConfigPublicStatus {
+  configured: boolean;
+  source: "admin-ui" | "env" | "none";
+  maskedKey: string | null;
+  updatedAt: string | null;
+  envConfigured: boolean;
+}
+
+const GEMINI_API_KEY_SETTING = "gemini_api_key";
+
+export class AppSettingsStore {
+  private db: DatabaseSync;
+
+  constructor(dbOrPath: string | DatabaseSync) {
+    if (typeof dbOrPath === "string") {
+      this.db = openPersistenceDatabase(dbOrPath);
+    } else {
+      this.db = dbOrPath;
+      ensurePersistenceSchema(this.db);
+    }
+  }
+
+  public getSetting(
+    key: string
+  ): { value: string; updatedAt: string } | null {
+    const row = this.db
+      .prepare("SELECT value, updated_at FROM app_settings WHERE key = ?")
+      .get(key) as { value: string; updated_at: string } | undefined;
+    if (!row) return null;
+    return { value: row.value, updatedAt: row.updated_at };
+  }
+
+  public setSetting(key: string, value: string): { updatedAt: string } {
+    const updatedAt = new Date().toISOString();
+    this.db
+      .prepare(
+        `INSERT INTO app_settings (key, value, updated_at)
+         VALUES (?, ?, ?)
+         ON CONFLICT(key) DO UPDATE SET
+           value = excluded.value,
+           updated_at = excluded.updated_at`
+      )
+      .run(key, value, updatedAt);
+    return { updatedAt };
+  }
+
+  public deleteSetting(key: string): boolean {
+    const res = this.db
+      .prepare("DELETE FROM app_settings WHERE key = ?")
+      .run(key);
+    return res.changes > 0;
+  }
+
+  public getEffectiveGeminiApiKey(): {
+    apiKey: string;
+    source: "admin-ui" | "env" | "none";
+    updatedAt: string | null;
+  } {
+    const stored = this.getSetting(GEMINI_API_KEY_SETTING);
+    const storedVal = stored?.value.trim() || "";
+    if (storedVal) {
+      return {
+        apiKey: storedVal,
+        source: "admin-ui",
+        updatedAt: stored?.updatedAt || null,
+      };
+    }
+
+    const envVal = (process.env.GEMINI_API_KEY || "").trim();
+    if (envVal) {
+      return {
+        apiKey: envVal,
+        source: "env",
+        updatedAt: null,
+      };
+    }
+
+    return {
+      apiKey: "",
+      source: "none",
+      updatedAt: null,
+    };
+  }
+
+  public getPublicGeminiConfigStatus(): GeminiConfigPublicStatus {
+    const effective = this.getEffectiveGeminiApiKey();
+    const envConfigured = Boolean((process.env.GEMINI_API_KEY || "").trim());
+    return {
+      configured: effective.source !== "none",
+      source: effective.source,
+      maskedKey: effective.apiKey ? maskApiKey(effective.apiKey) : null,
+      updatedAt: effective.updatedAt,
+      envConfigured,
+    };
+  }
+
+  public setGeminiApiKey(rawKey: string): GeminiConfigPublicStatus {
+    const trimmed = (rawKey || "").trim();
+    if (trimmed.length < 10) {
+      throw new Error(
+        "A chave da API Gemini deve ter pelo menos 10 caracteres."
+      );
+    }
+    if (/\s/.test(trimmed)) {
+      throw new Error(
+        "A chave da API Gemini não pode conter espaços ou quebras de linha."
+      );
+    }
+    this.setSetting(GEMINI_API_KEY_SETTING, trimmed);
+    return this.getPublicGeminiConfigStatus();
+  }
+
+  public clearGeminiApiKey(): GeminiConfigPublicStatus {
+    this.deleteSetting(GEMINI_API_KEY_SETTING);
+    return this.getPublicGeminiConfigStatus();
   }
 }

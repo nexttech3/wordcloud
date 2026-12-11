@@ -6,14 +6,22 @@ import path from "node:path";
 import {
   analyzePortugueseCorpus,
   buildGeneralStrategicFindings,
+  computeCorpusStats,
   extractContextualNuancesForCluster,
+  inferCategory,
   mergeTwoClusters,
   normalizePortugueseStem,
   parseSurveyCsvOrText,
+  sentenceMatchesWords,
   AnalysisConfig,
   WordCluster,
 } from "./portugueseNlp";
-import { computeWordCloudLayout, CloudDesignConfig } from "./cloudLayout";
+import {
+  computeWordCloudLayout,
+  CloudDesignConfig,
+  getCategoryColor,
+  PALETTE_PRESETS,
+} from "./cloudLayout";
 import { parseAndRepairGeminiJson } from "./jsonRepair";
 import { DEFAULT_INTERCEPT_SYSTEM_PROMPT } from "./sampleCorpora";
 
@@ -236,6 +244,28 @@ test("gerencia login e senha com scrypt, trava o bootstrap inicial e valida mód
   manager.close();
 });
 
+test("remove categorias fixas locais e calcula estatísticas factuais e cores dinâmicas", () => {
+  assert.equal(inferCategory("Amazônia"), "Sem classificação");
+  assert.equal(inferCategory("Violência Policial"), "Sem classificação");
+  assert.equal(inferCategory("Orçamento Secreto"), "Sem classificação");
+
+  for (const preset of PALETTE_PRESETS) {
+    assert.deepEqual(preset.categoryColors, {});
+    const color = getCategoryColor(preset, "Tema Emergente Qualquer");
+    assert.ok(preset.colors.includes(color));
+  }
+
+  const stats = computeCorpusStats(
+    "A transparência no orçamento é urgente.\n\nO orçamento público precisa de transparência.",
+    ["orçamento"],
+    3
+  );
+  assert.equal(stats.totalRespondents, 2);
+  assert.equal(stats.totalWordsRaw, 9);
+  assert.ok(stats.totalConnectorsRemoved >= 4);
+  assert.ok(stats.removedConnectorsTop.some((c) => c.word === "orçamento"));
+});
+
 test("suporta CSV RFC 4180 com quebras de linha dentro de aspas (multi-coluna e coluna única)", () => {
   const multiColCsv = `"Carimbo","Qual tema deve ser prioridade?"
 "2026-10-01","Primeira linha da resposta
@@ -455,6 +485,110 @@ test("sanitiza payload para o Firestore e formata exportação completa em Markd
   const csv = formatAnalysisAsCompleteCsv(sanitized);
   assert.ok(csv.includes("Conceito Canônico"));
   assert.ok(csv.includes("Explicação Estratégica Fluida"));
+});
+
+test("gerencia configuração persistente da chave API Gemini no AppSettingsStore", async () => {
+  const { AuthManager, AppSettingsStore, maskApiKey } = await import(
+    "./authStore"
+  );
+  assert.equal(maskApiKey("AIzaSy1234567890ABCD"), "AIza••••ABCD");
+  assert.equal(maskApiKey("short"), "••••");
+
+  const tempDir = fs.mkdtempSync(
+    path.join(os.tmpdir(), "lexiconuvem-gemini-cfg-")
+  );
+  const dbFile = path.join(tempDir, "settings.db");
+  const prevEnvKey = process.env.GEMINI_API_KEY;
+
+  try {
+    delete process.env.GEMINI_API_KEY;
+    const auth1 = new AuthManager(dbFile);
+    const settings1 = new AppSettingsStore(auth1.getDatabase());
+
+    assert.equal(settings1.getPublicGeminiConfigStatus().configured, false);
+    assert.equal(settings1.getPublicGeminiConfigStatus().source, "none");
+
+    assert.throws(() => settings1.setGeminiApiKey("curta"));
+    assert.throws(() => settings1.setGeminiApiKey("AIza chave com espaco"));
+
+    // Environment fallback works when DB has no key
+    process.env.GEMINI_API_KEY = "AIzaEnvFallbackKey123456";
+    const envStatus = settings1.getPublicGeminiConfigStatus();
+    assert.equal(envStatus.configured, true);
+    assert.equal(envStatus.source, "env");
+    assert.equal(envStatus.maskedKey, "AIza••••3456");
+
+    // Admin UI key overrides env key and persists across reopen
+    const savedStatus = settings1.setGeminiApiKey("AIzaAdminSavedKey987654");
+    assert.equal(savedStatus.configured, true);
+    assert.equal(savedStatus.source, "admin-ui");
+    assert.equal(savedStatus.maskedKey, "AIza••••7654");
+    assert.equal(savedStatus.envConfigured, true);
+    auth1.close();
+
+    const auth2 = new AuthManager(dbFile);
+    const settings2 = new AppSettingsStore(auth2.getDatabase());
+    const reloaded = settings2.getEffectiveGeminiApiKey();
+    assert.equal(reloaded.apiKey, "AIzaAdminSavedKey987654");
+    assert.equal(reloaded.source, "admin-ui");
+
+    // Clearing reverts back to env fallback
+    const cleared = settings2.clearGeminiApiKey();
+    assert.equal(cleared.source, "env");
+    assert.equal(cleared.maskedKey, "AIza••••3456");
+    auth2.close();
+  } finally {
+    if (prevEnvKey === undefined) {
+      delete process.env.GEMINI_API_KEY;
+    } else {
+      process.env.GEMINI_API_KEY = prevEnvKey;
+    }
+    fs.rmSync(tempDir, { recursive: true, force: true });
+  }
+});
+
+test("calcula coocorrências reais sem contaminar termos com povos indígenas ou agronegócio por menção isolada", () => {
+  const responses: string[] = [];
+  for (let i = 0; i < 20; i++) {
+    responses.push(
+      "Precisamos investigar a corrupção com emendas parlamentares, desvio de dinheiro público e lobby no congresso."
+    );
+  }
+  responses.push(
+    "A corrupção também aparece ligada a terras indígenas e pressão do agronegócio."
+  );
+
+  const result = analyzePortugueseCorpus(responses.join("\n\n"), defaultConfig);
+  const corrupcao = result.clusters.find((c) =>
+    c.canonical.toLowerCase().startsWith("corrup")
+  );
+  assert.ok(corrupcao);
+  assert.equal(corrupcao.totalCount, 21);
+
+  const subLabels = corrupcao.subthemes.map((s) => s.label.toLowerCase());
+  assert.ok(
+    subLabels.some((l) => /emendas|dinheiro|congresso/.test(l)),
+    `Esperava coocorrência real (emendas/dinheiro/congresso), veio: ${subLabels.join(", ")}`
+  );
+  assert.equal(
+    /povos indígenas|agronegócio/i.test(corrupcao.strategicExplanation),
+    false,
+    "Não deve usar regra fixa de povos indígenas ou agronegócio quando ocorre apenas 1 vez em 21"
+  );
+});
+
+test("filtra muletas genéricas (etc, grande, temas, questões, relação) e usa matching por palavra inteira", () => {
+  const sample =
+    "No primeiro momento abordamos grandes temas, questões, relação e etc sobre corrupção e educação.";
+  const result = analyzePortugueseCorpus(sample, defaultConfig);
+  const canonicals = result.clusters.map((c) => c.canonical.toLowerCase());
+
+  for (const filler of ["etc", "grande", "grandes", "tema", "temas", "questão", "questões", "relação"]) {
+    assert.equal(canonicals.includes(filler), false, `Filler '${filler}' não deveria aparecer`);
+  }
+
+  assert.equal(sentenceMatchesWords("No primeiro momento tudo mudou.", ["meio"]), false);
+  assert.equal(sentenceMatchesWords("Preservar o meio ambiente é urgente.", ["meio"]), true);
 });
 
 

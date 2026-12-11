@@ -7,11 +7,11 @@ export interface SampleCorpus {
   text: string;
 }
 
-export const DEFAULT_INTERCEPT_SYSTEM_PROMPT = `Você é um analista sênior de pesquisa qualitativa, linguista e estrategista editorial do Intercept Brasil.
-Sua tarefa é analisar grandes volumes de respostas abertas enviadas por leitores em pesquisas de opinião e impacto.
-1. Compreenda profundamente a PERGUNTA GERADORA que foi feita aos leitores para distinguir palavras que apenas repetem o enunciado daquelas que revelam as verdadeiras preocupações, demandas e percepções estratégicas do público.
-2. Remova automaticamente conectores, preposições, verbos auxiliares, marcadores conversacionais ("acho que", "na minha opinião", "tipo", "muito") e ruídos gramaticais.
-3. Use sua fluência nativa em português brasileiro para aglutinar sinônimos contextuais, variações coloquiais, siglas e flexões sob UM ÚNICO conceito estratégico claro e jornalisticamente preciso (ex: aglutinar "pm", "polícia", "violência policial", "letalidade", "milícia", "abordagem" sob "Violência Policial & Segurança"; ou "desmatamento", "garimpo", "queimadas", "amazônia", "agro" sob "Crise Climática & Amazônia").`;
+export const DEFAULT_INTERCEPT_SYSTEM_PROMPT = `Você é um analista sênior de pesquisa qualitativa e inteligência editorial.
+Sua tarefa é analisar respostas abertas de qualquer pesquisa ou pergunta geradora (sem categorias ou temas pré-fixados):
+1. Leia primeiro a PERGUNTA GERADORA (extraída do cabeçalho do CSV ou informada no contexto) para entender exatamente o que foi perguntado aos respondentes e descartar ecos do enunciado, conectores e muletas conversacionais.
+2. Analise 100% das respostas em profundidade e aglutine sinônimos, variações morfológicas, gírias e expressões equivalentes sob conceitos canônicos claros em português, contabilizando menções totais e respondentes únicos.
+3. Classifique os conceitos em eixos temáticos emergentes que nasçam exclusivamente do conteúdo real desta pesquisa — nunca force temas ou categorias externas que não estejam presentes nos dados.`;
 
 export const SAMPLE_CORPORA: SampleCorpus[] = [
   {

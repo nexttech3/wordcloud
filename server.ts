@@ -6,6 +6,7 @@ import { fileURLToPath } from "url";
 import { GoogleGenAI, Type } from "@google/genai";
 import { parseAndRepairGeminiJson } from "./src/utils/jsonRepair.ts";
 import {
+  AppSettingsStore,
   AuthManager,
   ForbiddenError,
   type PublicUserRecord,
@@ -67,9 +68,9 @@ function clearSessionCookie(
   );
 }
 
-function getAiClient() {
+function getAiClient(apiKey: string) {
   return new GoogleGenAI({
-    apiKey: process.env.GEMINI_API_KEY,
+    apiKey,
     apiVersion: "v1beta",
     httpOptions: {
       headers: {
@@ -151,6 +152,7 @@ function extractStepText(steps: InteractionStepLike[] | undefined): {
 async function startServer() {
   const authManager = new AuthManager(resolveDefaultDbPath());
   const savedAnalysesStore = new SavedAnalysesStore(authManager.getDatabase());
+  const appSettingsStore = new AppSettingsStore(authManager.getDatabase());
   const authRateLimiter = new SlidingWindowRateLimiter(10, 15 * 60 * 1000);
 
   const app = express();
@@ -376,6 +378,79 @@ async function startServer() {
   });
 
   /**
+   * Admin Gemini API Configuration Routes (Protected by requireAdmin)
+   */
+  app.get("/api/admin/gemini-config", requireAdmin, (_req, res) => {
+    res.json(appSettingsStore.getPublicGeminiConfigStatus());
+  });
+
+  app.put("/api/admin/gemini-config", requireAdmin, (req, res) => {
+    try {
+      const rawKey = String(req.body?.apiKey || "");
+      const status = appSettingsStore.setGeminiApiKey(rawKey);
+      res.json(status);
+    } catch (err: unknown) {
+      const msg =
+        err instanceof Error
+          ? err.message
+          : "Erro ao salvar a chave da API Gemini.";
+      res.status(400).json({ error: msg });
+    }
+  });
+
+  app.delete("/api/admin/gemini-config", requireAdmin, (_req, res) => {
+    const status = appSettingsStore.clearGeminiApiKey();
+    res.json(status);
+  });
+
+  app.post("/api/admin/gemini-config/test", requireAdmin, async (req, res) => {
+    const typedKey = String(req.body?.apiKey || "").trim();
+    const effective = appSettingsStore.getEffectiveGeminiApiKey();
+    const keyToTest = typedKey || effective.apiKey;
+
+    if (!keyToTest) {
+      res.status(400).json({
+        error:
+          "Nenhuma chave Gemini informada ou configurada para testar.",
+      });
+      return;
+    }
+    if (/\s/.test(keyToTest) || keyToTest.length < 10) {
+      res.status(400).json({
+        error:
+          "Formato de chave inválido (mínimo de 10 caracteres sem espaços).",
+      });
+      return;
+    }
+
+    try {
+      const ai = getAiClient(keyToTest);
+      await Promise.race([
+        ai.models.list({ config: { pageSize: 1 } }),
+        new Promise((_, reject) =>
+          setTimeout(
+            () =>
+              reject(
+                new Error("Tempo limite excedido ao conectar à API Gemini.")
+              ),
+            15000
+          )
+        ),
+      ]);
+      res.json({
+        ok: true,
+        message: "Conexão com a API Gemini validada com sucesso.",
+      });
+    } catch (err: unknown) {
+      const msg =
+        err instanceof Error
+          ? err.message
+          : "Falha ao validar a chave na API Gemini.";
+      res.status(400).json({ error: msg });
+    }
+  });
+
+  /**
    * Shared Saved Analyses Library Routes (Protected by requireAuth + SQLite persistence)
    */
   app.get("/api/saved-analyses", requireAuth, (req, res) => {
@@ -468,11 +543,12 @@ async function startServer() {
         maxTerms = 26,
       } = req.body;
 
-      if (!process.env.GEMINI_API_KEY) {
+      const { apiKey } = appSettingsStore.getEffectiveGeminiApiKey();
+      if (!apiKey) {
         sendEvent({
           type: "error",
           error:
-            "Chave GEMINI_API_KEY não configurada no servidor. Verifique Settings > Secrets.",
+            "Chave GEMINI_API_KEY não configurada no servidor. Configure em Módulo Admin → Configuração da API Gemini ou defina GEMINI_API_KEY.",
         });
         finishStream();
         return;
@@ -498,7 +574,7 @@ async function startServer() {
 
       const effectiveSystemPrompt =
         (systemPrompt || "").trim() ||
-        "Você é um analista sênior de pesquisa qualitativa e inteligência editorial do Intercept Brasil. Analise as respostas abertas dos leitores, remova conectores e palavras que apenas repetem a pergunta, e aglutine sinônimos e variações sob conceitos estratégicos claros.";
+        "Você é um analista sênior de pesquisa qualitativa e inteligência editorial. Leia a pergunta geradora (extraída do cabeçalho do CSV) para compreender o contexto da pesquisa, remova conectores e ecos do enunciado, aglutine sinônimos e classifique os conceitos exclusivamente em eixos temáticos emergentes das respostas reais (sem temas ou categorias pré-fixadas).";
 
       const hasOriginalCsv =
         typeof rawCsvContent === "string" && rawCsvContent.trim().length > 0;
@@ -516,12 +592,12 @@ async function startServer() {
       const effectiveQuestion =
         (surveyQuestion || "").trim() ||
         csvFirstLineHeader ||
-        "Questão aberta geral da pesquisa com leitores do Intercept Brasil.";
+        "Questão aberta da pesquisa.";
 
       const escapeCsvCell = (val: string) =>
         `"${val.replace(/"/g, '""').replace(/\r?\n/g, " ")}"`;
       const responseLines = String(rawCorpusText || "")
-        .split(/\n+/)
+        .split(/\n\s*\n+|\n+/)
         .map((l) => l.trim())
         .filter((l) => l.length > 1);
 
@@ -541,9 +617,10 @@ async function startServer() {
 
       const fullCorpusPayload = hasOriginalCsv
         ? `ARQUIVO CSV ORIGINAL (${csvFileName || "pesquisa.csv"} — 1ª linha é a pergunta geradora, 2ª linha em diante são as respostas):\n"""\n${rawCsvContent.slice(0, 500000)}\n"""`
-        : `RESPOSTAS ABERTAS DOS LEITORES:\n"""\n${(rawCorpusText || "").slice(0, 500000)}\n"""`;
+        : `RESPOSTAS ABERTAS DOS PARTICIPANTES:\n"""\n${(rawCorpusText || "").slice(0, 500000)}\n"""`;
 
-      const ai = getAiClient();
+      const ai = getAiClient(apiKey);
+      const SANDBOX_CSV_PATH = "data/pesquisa.csv";
 
       const extractJsonFromOutput = (
         fullOutput: string,
@@ -586,10 +663,13 @@ async function startServer() {
       const parseQualitativeSections = (rawText: string) => {
         const cleaned = rawText.trim();
         const execMatch = cleaned.match(
-          /\[\[SINTESE_EXECUTIVA\]\]([\s\S]*?)(?=\[\[RELATORIO_ANALITICO\]\]|$)/i
+          /\[\[SINTESE_EXECUTIVA\]\]([\s\S]*?)(?=\[\[RELATORIO_ANALITICO\]\]|\[\[TAXONOMIA_EMERGENTE\]\]|$)/i
         );
         const reportMatch = cleaned.match(
-          /\[\[RELATORIO_ANALITICO\]\]([\s\S]*)$/i
+          /\[\[RELATORIO_ANALITICO\]\]([\s\S]*?)(?=\[\[TAXONOMIA_EMERGENTE\]\]|$)/i
+        );
+        const taxonomyMatch = cleaned.match(
+          /\[\[TAXONOMIA_EMERGENTE\]\]([\s\S]*)$/i
         );
 
         if (reportMatch?.[1]?.trim()) {
@@ -605,12 +685,14 @@ async function startServer() {
           return {
             executiveSummary: exec,
             analyticalReport: report,
+            emergentTaxonomy: taxonomyMatch?.[1]?.trim() || "",
           };
         }
 
         const paragraphs = cleaned
           .replace(/\[\[SINTESE_EXECUTIVA\]\]/gi, "")
           .replace(/\[\[RELATORIO_ANALITICO\]\]/gi, "")
+          .replace(/\[\[TAXONOMIA_EMERGENTE\]\]/gi, "")
           .split(/\n\n+/)
           .map((p) => p.trim())
           .filter(Boolean);
@@ -622,10 +704,11 @@ async function startServer() {
           analyticalReport:
             paragraphs.join("\n\n") ||
             "Relatório analítico concluído a partir da leitura integral das respostas.",
+          emergentTaxonomy: taxonomyMatch?.[1]?.trim() || "",
         };
       };
 
-      const quantResponseFormat = {
+      const classifierResponseFormat = {
         type: Type.OBJECT,
         properties: {
           executiveSummary: {
@@ -652,7 +735,7 @@ async function startServer() {
                 canonical: {
                   type: Type.STRING,
                   description:
-                    "Conceito canônico estratégico em português (2 a 3 palavras no máx).",
+                    "Conceito canônico claro em português (1 a 3 palavras) que represente os sinônimos aglutinados.",
                 },
                 totalCount: {
                   type: Type.INTEGER,
@@ -675,12 +758,13 @@ async function startServer() {
                 },
                 category: {
                   type: Type.STRING,
-                  description: "Eixo temático editorial do conceito.",
+                  description:
+                    "Categoria ou eixo temático emergente descoberto diretamente dos dados desta pesquisa (não use categorias fixas).",
                 },
                 strategicExplanation: {
                   type: Type.STRING,
                   description:
-                    "Explicação analítica fluida (2 a 3 frases em texto corrido) explicando o que este termo reúne e quais nuances os leitores expressaram nele.",
+                    "Explicação analítica fluida (2 a 3 frases em texto corrido) baseada exclusivamente no que os respondentes disseram ao usar este conceito.",
                 },
                 synonyms: {
                   type: Type.ARRAY,
@@ -693,6 +777,38 @@ async function startServer() {
                     required: ["word", "count"],
                   },
                 },
+                contexts: {
+                  type: Type.ARRAY,
+                  items: { type: Type.STRING },
+                  description:
+                    "2 a 3 trechos literais curtos extraídos das respostas reais que mencionam este conceito.",
+                },
+                nuances: {
+                  type: Type.ARRAY,
+                  items: { type: Type.STRING },
+                  description:
+                    "2 a 4 nuances qualitativas específicas observadas nas falas sobre este conceito.",
+                },
+                subthemes: {
+                  type: Type.ARRAY,
+                  description:
+                    "2 a 4 subtemas internos reais identificados dentro das respostas sobre este conceito.",
+                  items: {
+                    type: Type.OBJECT,
+                    properties: {
+                      label: { type: Type.STRING },
+                      weightLabel: { type: Type.STRING },
+                      description: { type: Type.STRING },
+                    },
+                    required: ["label", "weightLabel", "description"],
+                  },
+                },
+                associatedThemes: {
+                  type: Type.ARRAY,
+                  items: { type: Type.STRING },
+                  description:
+                    "2 a 4 temas ou conceitos adjacentes que aparecem junto com este nas respostas.",
+                },
               },
               required: [
                 "canonical",
@@ -703,6 +819,10 @@ async function startServer() {
                 "category",
                 "strategicExplanation",
                 "synonyms",
+                "contexts",
+                "nuances",
+                "subthemes",
+                "associatedThemes",
               ],
             },
           },
@@ -715,74 +835,280 @@ async function startServer() {
         ],
       };
 
+      const useAntigravitySandbox = executionMode === "antigravity-sandbox";
+
       sendEvent({
         type: "trace",
         trace: {
-          phase: "dual-agent-dispatch",
+          phase: "stage1-agents",
           stepType: "status",
-          title:
-            "Iniciando 2 Agentes Especialistas em Paralelo (Timeout: 5 min)",
-          detail: `Agente 1 (Quantitativo/JSON via Python ${executionMode === "antigravity-sandbox" ? "Sandbox" : "Code Execution"}) + Agente 2 (Qualitativo Sênior com High Thinking em prosa livre) disparados simultaneamente sobre 100% dos dados.`,
+          title: useAntigravitySandbox
+            ? "Etapa 1 — Iniciando 2 Agentes Antigravity em Paralelo"
+            : "Etapa 1 — Iniciando 2 Agentes em Paralelo (Interactions API)",
+          detail: useAntigravitySandbox
+            ? `Agente 1 (Quantitativo Python · gemini-4-neon) e Agente 2 (Qualitativo · gemini-4-carbon) analisando "${csvFileName || "pesquisa.csv"}" frente à pergunta "${effectiveQuestion.slice(0, 90)}..."`
+            : `Agente 1 (Code Execution · gemini-4-neon) e Agente 2 (High Thinking · gemini-4-carbon) analisando 100% das respostas.`,
         },
       });
 
-      if (truncatedForQualitative) {
+      if (truncatedForQualitative && !useAntigravitySandbox) {
         sendEvent({
           type: "trace",
           trace: {
-            phase: "dual-agent-dispatch",
+            phase: "stage1-agents",
             stepType: "warning",
             title: "Corpus extenso (> 500 mil caracteres)",
-            detail: `O material enviado tem ${rawInputLength.toLocaleString("pt-BR")} caracteres. O Agente Qualitativo recebeu os primeiros 500.000 caracteres para manter a janela de contexto; o Agente Sandbox lê o arquivo montado completo.`,
+            detail: `O material enviado tem ${rawInputLength.toLocaleString("pt-BR")} caracteres e foi limitado aos primeiros 500.000 caracteres no modo direto.`,
           },
         });
       }
 
       // =========================================================================
-      // AGENTE 2 (QUALITATIVO SÊNIOR): gemini-4-carbon com thinking_level: "high"
-      // Prosa editorial livre (SEM response_format JSON) — máxima reflexão sem travar!
+      // ETAPA 1 · AGENTE 1 (QUANTITATIVO): Lê 100% do CSV em Python, calcula
+      // respondentes únicos, n-gramas, frequências e coocorrências sem viés
       // =========================================================================
-      const runQualitativeAgent = async (): Promise<{
-        executiveSummary: string;
-        analyticalReport: string;
-        step1Reflection: string;
+      const runQuantitativeDirect = async (): Promise<{
+        auditSummary: string;
         interactionId: string | null;
+        usedSandbox: boolean;
       }> => {
-        sendEvent({
-          type: "trace",
-          trace: {
-            phase: "agent-qualitative",
-            stepType: "status",
-            title:
-              "Agente 2 (Qualitativo · High Thinking): Leitura Profunda e Relatório",
-            detail: `Analisando 100% das respostas frente à pergunta "${effectiveQuestion.slice(0, 110)}..." com capacidade máxima de reflexão.`,
-          },
-        });
-
-        const qualitativePrompt = `PERGUNTA GERADORA DA PESQUISA COM LEITORES:
+        const directQuantPrompt = `PERGUNTA GERADORA DA PESQUISA (CONTEXTO DO CABEÇALHO):
 "${effectiveQuestion}"
 
 ${fullCorpusPayload}
 
-PRÉ-CONTAGEM DE APOIO (FREQUÊNCIAS DE REFERÊNCIA):
-${compactFrequencies}
+PALAVRAS BLOQUEADAS PELO ANALISTA:
+${(customStopwords || []).join(", ") || "Nenhuma"}
+
+${compactFrequencies ? `CONTAGEM AUXILIAR DE REFERÊNCIA:\n${compactFrequencies}\n` : ""}
+
+TAREFA DA ETAPA 1 (AGENTE QUANTITATIVO):
+Use Python (code_execution) para ler 100% das respostas (ignorando o cabeçalho/pergunta na 1ª linha), remover conectores, stopwords, palavras bloqueadas e ecos literais da própria pergunta.
+Calcule em Python e imprima um resumo estruturado contendo:
+1. Total de respostas/respondentes únicos ("total_respondents").
+2. Os 50 unigramas e 30 bigramas/n-gramas mais frequentes com contagem de menções E contagem de respondentes únicos.
+3. Os principais pares de coocorrência reais entre termos dentro da mesma resposta.`;
+
+        const interaction = await ai.interactions.create(
+          {
+            model: "gemini-4-neon",
+            system_instruction: effectiveSystemPrompt,
+            tools: [{ type: "code_execution" }],
+            generation_config: {
+              thinking_level: "medium",
+            },
+            input: directQuantPrompt,
+          },
+          { timeout: HIGH_TIMEOUT_MS }
+        );
+
+        const extracted = extractStepText(
+          interaction.steps as InteractionStepLike[]
+        );
+        for (const c of extracted.codeCalls.slice(0, 3)) {
+          sendEvent({
+            type: "trace",
+            trace: {
+              phase: "agent-quantitative",
+              stepType: "code_execution",
+              title: "Agente 1 (Code Execution): Auditoria Python",
+              detail: `${c.code.slice(0, 300)}\n→ Saída: ${c.output.slice(0, 260)}`,
+            },
+          });
+        }
+
+        const auditSummary = (
+          extracted.fullOutput ||
+          interaction.output_text ||
+          extracted.codeCalls.map((c) => c.rawOutput).join("\n")
+        ).trim();
+
+        sendEvent({
+          type: "trace",
+          trace: {
+            phase: "agent-quantitative",
+            stepType: "status",
+            title: "Agente 1 Concluído: Auditoria Quantitativa Pronta",
+            detail: auditSummary.slice(0, 320),
+          },
+        });
+
+        return {
+          auditSummary,
+          interactionId: interaction.id || null,
+          usedSandbox: false,
+        };
+      };
+
+      const runQuantitativeAgent = async (): Promise<{
+        auditSummary: string;
+        interactionId: string | null;
+        usedSandbox: boolean;
+      }> => {
+        if (useAntigravitySandbox) {
+          sendEvent({
+            type: "trace",
+            trace: {
+              phase: "agent-quantitative",
+              stepType: "status",
+              title: `Agente 1 (Antigravity · Python): Auditando ${csvFileName || "pesquisa.csv"}`,
+              detail: `Lendo "${SANDBOX_CSV_PATH}" em sessão Antigravity (1ª linha = pergunta, 2ª+ = respostas).`,
+            },
+          });
+
+          const quantSandboxPrompt = `ARQUIVO CSV DA PESQUISA MONTADO NO WORKSPACE:
+Caminho: ${SANDBOX_CSV_PATH}
+- 1ª LINHA (CABEÇALHO): Pergunta geradora da pesquisa -> "${effectiveQuestion}"
+- 2ª LINHA EM DIANTE: Respostas abertas dos participantes.
 
 PALAVRAS BLOQUEADAS PELO ANALISTA:
 ${(customStopwords || []).join(", ") || "Nenhuma"}
 
-SUA MISSÃO COMO AGENTE QUALITATIVO SÊNIOR:
-Leia integralmente as respostas acima e produza uma análise estratégica profunda e fluida para a equipe editorial do Intercept Brasil.
-NÃO devolva JSON, nem listas fragmentadas de sub-termos soltos. Escreva prosa editorial rica e bem articulada usando EXATAMENTE estes dois marcadores:
+SUA MISSÃO NA ETAPA 1 (AGENTE QUANTITATIVO):
+1. Use Python (csv.reader) para ler 100% de "${SANDBOX_CSV_PATH}" (detectando automaticamente se é coluna única ou multi-coluna, escolhendo a coluna de respostas abertas caso haja múltiplas colunas).
+2. Remova conectores em português, palavras bloqueadas e palavras que apenas repetem o enunciado da pergunta "${effectiveQuestion}".
+3. Calcule e salve um arquivo "data/quant_audit.json" no workspace (e também imprima um resumo claro na resposta) contendo:
+   - "survey_question": pergunta detectada no cabeçalho
+   - "total_respondents": quantidade real de respostas não vazias
+   - "top_terms": os 60 termos/radicais e bigramas mais frequentes com {"term", "mentions", "respondents", "pct", "variants"}
+   - "cooccurrences": principais termos que aparecem juntos nas mesmas respostas
+4. NÃO invente categorias ainda — um Agente Classificador na Etapa 2 combinará sua auditoria numérica com a análise qualitativa do Agente 2 nesta mesma sessão.`;
+
+          try {
+            const agentInteraction = await ai.interactions.create(
+              {
+                agent: "antigravity-preview-09-2026",
+                environment: {
+                  type: "remote",
+                  sources: [
+                    {
+                      type: "inline",
+                      content: mountedCsvContent,
+                      target: SANDBOX_CSV_PATH,
+                    },
+                  ],
+                },
+                system_instruction: effectiveSystemPrompt,
+                agent_config: {
+                  type: "antigravity",
+                  model: "gemini-4-neon",
+                },
+                input: quantSandboxPrompt,
+              },
+              { timeout: HIGH_TIMEOUT_MS }
+            );
+
+            const extracted = extractStepText(
+              agentInteraction.steps as InteractionStepLike[]
+            );
+
+            for (const t of extracted.thoughts.slice(0, 2)) {
+              sendEvent({
+                type: "trace",
+                trace: {
+                  phase: "agent-quantitative",
+                  stepType: "thought",
+                  title: "Agente 1 (Antigravity): Planejamento Quantitativo",
+                  detail: t.slice(0, 400),
+                },
+              });
+            }
+
+            for (const c of extracted.codeCalls.slice(0, 3)) {
+              sendEvent({
+                type: "trace",
+                trace: {
+                  phase: "agent-quantitative",
+                  stepType: "code_execution",
+                  title: "Agente 1 (Antigravity): Execução Python no Sandbox",
+                  detail: `${c.code.slice(0, 300)}\n→ Saída: ${c.output.slice(0, 260)}`,
+                },
+              });
+            }
+
+            const auditSummary = (
+              extracted.fullOutput ||
+              agentInteraction.output_text ||
+              extracted.codeCalls.map((c) => c.rawOutput).join("\n")
+            ).trim();
+
+            if (auditSummary && agentInteraction.id) {
+              sendEvent({
+                type: "trace",
+                trace: {
+                  phase: "agent-quantitative",
+                  stepType: "status",
+                  title: "Agente 1 Concluído (Sessão Antigravity Pronta)",
+                  detail: auditSummary.slice(0, 320),
+                },
+              });
+              return {
+                auditSummary,
+                interactionId: agentInteraction.id,
+                usedSandbox: true,
+              };
+            }
+          } catch (sandboxErr: unknown) {
+            const sbMsg =
+              sandboxErr instanceof Error
+                ? sandboxErr.message
+                : String(sandboxErr);
+            console.warn(
+              "Aviso no Agente 1 Antigravity, alternando para Code Execution direto:",
+              sbMsg
+            );
+            sendEvent({
+              type: "trace",
+              trace: {
+                phase: "agent-quantitative",
+                stepType: "status",
+                title: "Agente 1: Alternando para Python Code Execution direto",
+                detail: sbMsg.slice(0, 220),
+              },
+            });
+          }
+        }
+
+        return runQuantitativeDirect();
+      };
+
+      // =========================================================================
+      // ETAPA 1 · AGENTE 2 (QUALITATIVO): Lê integralmente a pergunta e as
+      // respostas, sem exemplos temáticos pré-fixados, descobrindo a taxonomia
+      // orgânica da pesquisa
+      // =========================================================================
+      const runQualitativeDirect = async (): Promise<{
+        executiveSummary: string;
+        analyticalReport: string;
+        emergentTaxonomy: string;
+        step1Reflection: string;
+        interactionId: string | null;
+      }> => {
+        const qualitativePrompt = `PERGUNTA GERADORA DA PESQUISA (EXTRAÍDA DO CABEÇALHO DO CSV):
+"${effectiveQuestion}"
+
+${fullCorpusPayload}
+
+PALAVRAS BLOQUEADAS PELO ANALISTA:
+${(customStopwords || []).join(", ") || "Nenhuma"}
+
+SUA MISSÃO COMO AGENTE QUALITATIVO SÊNIOR (ETAPA 1):
+Analise integralmente as respostas acima à luz do System Prompt e da Pergunta Geradora.
+IMPORTANTE: NÃO presuma nem force nenhum tema externo que não esteja nas respostas desta pesquisa. Deixe os temas, tensões e categorias emergirem 100% do material lido.
+Use EXATAMENTE estes três marcadores:
 
 [[SINTESE_EXECUTIVA]]
-Escreva exatamente 2 frases diretas e estratégicas sintetizando o que os leitores responderam à pergunta.
+Escreva exatamente 2 frases diretas sintetizando o que os participantes responderam à pergunta.
 
 [[RELATORIO_ANALITICO]]
 Escreva um memorando analítico fluido de 4 a 5 parágrafos bem articulados (separados por linha em branco) cobrindo:
-1. O padrão central das respostas e o que mais mobiliza a audiência diante da pergunta feita.
-2. As nuances internas e contradições dentro dos grandes temas (ex.: como menções a meio ambiente articulam povos indígenas, agronegócio, garimpo e crise climática; como segurança pública e crime organizado se conectam a milícias, letalidade policial e estado; ou como política, transparência e democracia aparecem nas falas).
-3. As vozes secundárias, demandas emergentes e alertas que não aparecem só na contagem bruta de palavras.
-4. Um fechamento claro com recomendações e prioridades estratégicas para a cobertura e tomada de decisão do Intercept Brasil.`;
+1. O padrão central das respostas diante da pergunta feita.
+2. As nuances internas, motivos e contradições observadas nas falas reais (apenas dos temas presentes neste corpus).
+3. As vozes minoritárias, demandas emergentes e alertas relevantes que não aparecem só na contagem bruta.
+4. Um fechamento claro com recomendações práticas aderentes ao contexto definido no System Prompt.
+
+[[TAXONOMIA_EMERGENTE]]
+Liste de 4 a 7 eixos temáticos orgânicos que emergiram exclusivamente destas respostas (nome do eixo + o que ele reúne neste conjunto específico de respostas), para orientar a classificação final dos termos na Etapa 2.`;
 
         let qualInteraction;
         try {
@@ -819,14 +1145,14 @@ Escreva um memorando analítico fluido de 4 a 5 parágrafos bem articulados (sep
           qualInteraction.steps as InteractionStepLike[]
         );
 
-        for (const t of qualExtracted.thoughts.slice(0, 3)) {
+        for (const t of qualExtracted.thoughts.slice(0, 2)) {
           sendEvent({
             type: "trace",
             trace: {
               phase: "agent-qualitative",
               stepType: "thought",
-              title: "Reflexão Interna (Agente Qualitativo · High Thinking)",
-              detail: t.slice(0, 500),
+              title: "Agente 2 (Qualitativo · High Thinking): Reflexão",
+              detail: t.slice(0, 400),
             },
           });
         }
@@ -836,7 +1162,7 @@ Escreva um memorando analítico fluido de 4 a 5 parágrafos bem articulados (sep
           qualInteraction.output_text ||
           ""
         ).trim();
-        const { executiveSummary, analyticalReport } =
+        const { executiveSummary, analyticalReport, emergentTaxonomy } =
           parseQualitativeSections(rawProse);
 
         sendEvent({
@@ -844,14 +1170,15 @@ Escreva um memorando analítico fluido de 4 a 5 parágrafos bem articulados (sep
           trace: {
             phase: "agent-qualitative",
             stepType: "reflection_output",
-            title: "Agente 2 Concluído: Relatório Qualitativo (High Thinking)",
-            detail: analyticalReport.slice(0, 600),
+            title: "Agente 2 Concluído: Leitura Qualitativa & Taxonomia Emergente",
+            detail: analyticalReport.slice(0, 480),
           },
         });
 
         return {
           executiveSummary,
           analyticalReport,
+          emergentTaxonomy,
           step1Reflection:
             qualExtracted.thoughts.join("\n\n").slice(0, 4000) ||
             analyticalReport,
@@ -859,219 +1186,52 @@ Escreva um memorando analítico fluido de 4 a 5 parágrafos bem articulados (sep
         };
       };
 
-      // =========================================================================
-      // AGENTE 1 (QUANTITATIVO & JSON VIA PYTHON): Sandbox Antigravity ou Code Execution
-      // Lê 100% do CSV em Python, conta termos, aglutina sinônimos e emite JSON via json.dumps()
-      // =========================================================================
-      const runQuantitativeCodeExecution = async (): Promise<{
-        parsed: Record<string, unknown>;
+      const runQualitativeAgent = async (): Promise<{
+        executiveSummary: string;
+        analyticalReport: string;
+        emergentTaxonomy: string;
+        step1Reflection: string;
         interactionId: string | null;
-        usedSandbox: boolean;
       }> => {
-        sendEvent({
-          type: "trace",
-          trace: {
-            phase: "agent-quantitative",
-            stepType: "status",
-            title:
-              "Agente 1 (Quantitativo · Python Code Execution): Contando e Estruturando JSON",
-            detail: `Processando 100% das respostas em Python para contar frequências, aglutinar sinônimos (até ${targetMaxClusters} conceitos) e serializar JSON válido via json.dumps().`,
-          },
-        });
-
-        const quantCodeExecPrompt = `PERGUNTA GERADORA DA PESQUISA:
-"${effectiveQuestion}"
-
-${fullCorpusPayload}
-
-PRÉ-CONTAGEM DE APOIO:
-${compactFrequencies}
-
-PALAVRAS BLOQUEADAS ADICIONAIS:
-${(customStopwords || []).join(", ") || "Nenhuma"}
-
-TAREFA DO AGENTE QUANTITATIVO (USE CODE EXECUTION EM PYTHON):
-1. Use Python (code_execution) para processar 100% das respostas (ignorando a 1ª linha se for cabeçalho/pergunta), remover conectores, stopwords e ecos da pergunta, e auditar as frequências reais dos termos, além do total de respondentes/respostas únicas ("totalRespondents").
-2. Aglutine sinônimos contextuais, gírias e flexões sob no máximo ${targetMaxClusters} conceitos estratégicos canônicos em português (máximo 2 a 3 palavras por conceito), somando as contagens exatas de menções em "totalCount", contando quantas respostas distintas citam ao menos um termo do conceito em "respondentCount", calculando "respondentPct = round(respondentCount / totalRespondents * 100, 1)" e listando os sinônimos em "synonyms" (até 8 variantes por conceito).
-3. Para cada conceito, escreva em "strategicExplanation" um parágrafo analítico FLUIDO (2 a 3 frases em texto corrido) explicando o que os leitores quiseram dizer ao acionar aquele termo e suas principais nuances.
-4. No Python, monte o dicionário final e imprima JSON 100% válido usando json.dumps(resultado, ensure_ascii=False), e devolva esse JSON dentro de um bloco \`\`\`json com EXATAMENTE esta estrutura:
-{
-  "executiveSummary": "Síntese quantitativa curta (2 frases).",
-  "totalRespondents": 120,
-  "removedConnectorsSample": ["termo1", "termo2"],
-  "clusters": [
-    {
-      "canonical": "Conceito Estratégico",
-      "totalCount": 18,
-      "respondentCount": 14,
-      "respondentPct": 11.7,
-      "strategicScore": 95,
-      "category": "Eixo Temático",
-      "strategicExplanation": "Explicação fluida de 2 a 3 frases sobre o conceito e suas nuances.",
-      "synonyms": [{ "word": "variante1", "count": 11 }, { "word": "variante2", "count": 7 }]
-    }
-  ]
-}`;
-
-        try {
-          const codeExecInteraction = await ai.interactions.create(
-            {
-              model: "gemini-4-neon",
-              system_instruction: effectiveSystemPrompt,
-              tools: [{ type: "code_execution" }],
-              generation_config: {
-                thinking_level: "medium",
-              },
-              input: quantCodeExecPrompt,
-            },
-            { timeout: HIGH_TIMEOUT_MS }
-          );
-
-          const extracted = extractStepText(
-            codeExecInteraction.steps as InteractionStepLike[]
-          );
-
-          for (const c of extracted.codeCalls) {
-            sendEvent({
-              type: "trace",
-              trace: {
-                phase: "agent-quantitative",
-                stepType: "code_execution",
-                title: "Agente 1: Execução Python (Contagem & json.dumps)",
-                detail: `${c.code.slice(0, 350)}\n→ Saída: ${c.output.slice(0, 250)}`,
-              },
-            });
-          }
-
-          const rawOut =
-            extracted.fullOutput || codeExecInteraction.output_text || "";
-          const parsed = extractJsonFromOutput(rawOut, extracted.codeCalls);
-          if (parsed) {
-            sendEvent({
-              type: "trace",
-              trace: {
-                phase: "agent-quantitative",
-                stepType: "status",
-                title:
-                  "Agente 1 Concluído: Nuvem de Palavras & JSON Verificados via Python",
-                detail: `${Array.isArray(parsed.clusters) ? parsed.clusters.length : 0} conceitos canônicos estruturados com precisão.`,
-              },
-            });
-            return {
-              parsed,
-              interactionId: codeExecInteraction.id || null,
-              usedSandbox: false,
-            };
-          }
-        } catch (codeExecErr: unknown) {
-          console.warn(
-            "Aviso no Agente 1 (Code Execution), consolidando JSON estruturado via gemini-4-neon:",
-            codeExecErr instanceof Error
-              ? codeExecErr.message
-              : String(codeExecErr)
-          );
-        }
-
-        // Guaranteed structured fallback (high timeout, no previous_interaction_id overhead)
-        const fallbackInteraction = await ai.interactions.create(
-          {
-            model: "gemini-4-neon",
-            system_instruction: effectiveSystemPrompt,
-            generation_config: {
-              thinking_level: "low",
-            },
-            input: `PERGUNTA GERADORA: "${effectiveQuestion}"\n\n${fullCorpusPayload}\n\nPRÉ-CONTAGEM:\n${compactFrequencies}\n\nPALAVRAS BLOQUEADAS: ${(customStopwords || []).join(", ") || "Nenhuma"}\n\nGere até ${targetMaxClusters} conceitos canônicos aglutinados para o Word Cloud com somas exatas (totalCount), contagem e percentual de respondentes únicos (totalRespondents, respondentCount, respondentPct), sinônimos (até 8 por conceito) e explicação analítica fluida (2 a 3 frases) por termo.`,
-            response_format: quantResponseFormat,
-          },
-          { timeout: HIGH_TIMEOUT_MS }
-        );
-
-        const fbExtracted = extractStepText(
-          fallbackInteraction.steps as InteractionStepLike[]
-        );
-        const rawFbJson = (
-          fbExtracted.fullOutput ||
-          fallbackInteraction.output_text ||
-          ""
-        ).trim();
-        const parsedFb =
-          parseAndRepairGeminiJson<Record<string, unknown>>(rawFbJson);
-
-        sendEvent({
-          type: "trace",
-          trace: {
-            phase: "agent-quantitative",
-            stepType: "status",
-            title: "Agente 1 Concluído: Nuvem de Palavras Estruturada",
-            detail: `${Array.isArray(parsedFb.clusters) ? parsedFb.clusters.length : 0} conceitos estratégicos prontos para fusão.`,
-          },
-        });
-
-        return {
-          parsed: parsedFb,
-          interactionId: fallbackInteraction.id || null,
-          usedSandbox: false,
-        };
-      };
-
-      const runQuantitativeAgent = async (): Promise<{
-        parsed: Record<string, unknown>;
-        interactionId: string | null;
-        usedSandbox: boolean;
-      }> => {
-        if (executionMode === "antigravity-sandbox") {
+        if (useAntigravitySandbox) {
           sendEvent({
             type: "trace",
             trace: {
-              phase: "agent-quantitative",
+              phase: "agent-qualitative",
               stepType: "status",
-              title: hasOriginalCsv
-                ? `Agente 1 (Sandbox Python): Montando ${csvFileName || "pesquisa.csv"}`
-                : "Agente 1 (Sandbox Python): Montando /workspace/data/pesquisa_intercept.csv",
-              detail: `Lendo 100% das linhas em Python no Sandbox Linux (1ª linha = pergunta contexto, 2ª+ = respostas) e gerando JSON via json.dumps().`,
+              title: "Agente 2 (Antigravity · Qualitativo): Lendo Respostas Completas",
+              detail: `Analisando "${SANDBOX_CSV_PATH}" (gemini-4-carbon) frente à pergunta "${effectiveQuestion.slice(0, 90)}..."`,
             },
           });
 
-          const quantSandboxPrompt = `${effectiveSystemPrompt}
+          const qualSandboxPrompt = `ARQUIVO CSV DA PESQUISA MONTADO NO WORKSPACE:
+Caminho: ${SANDBOX_CSV_PATH}
+- 1ª LINHA (CABEÇALHO): Pergunta geradora da pesquisa -> "${effectiveQuestion}"
+- 2ª LINHA EM DIANTE: Respostas abertas dos participantes.
 
-ARQUIVO CSV MONTADO NO SANDBOX LINUX:
-O arquivo CSV completo (${csvFileName || "pesquisa_intercept.csv"}) está em:
-/workspace/data/pesquisa_intercept.csv
-- 1ª LINHA (HEADER): Pergunta geradora da pesquisa: "${effectiveQuestion}"
-- 2ª LINHA EM DIANTE: 100% das respostas abertas dos leitores.
-
-PALAVRAS BLOQUEADAS ADICIONAIS:
+PALAVRAS BLOQUEADAS PELO ANALISTA:
 ${(customStopwords || []).join(", ") || "Nenhuma"}
 
-PRÉ-CONTAGEM DE APOIO:
-${compactFrequencies}
+SUA MISSÃO NA ETAPA 1 (AGENTE QUALITATIVO SÊNIOR):
+1. Leia integralmente as respostas em "${SANDBOX_CSV_PATH}" (usando Python/ferramentas de leitura de arquivo se o CSV for grande, amostrando estrategicamente e lendo blocos completos sem perder nuances) à luz do System Prompt e da Pergunta Geradora.
+2. NÃO presuma nem force nenhum tema externo pré-concebido. Descubra os temas, significados e eixos exclusivamente a partir do que está escrito neste arquivo.
+3. Responda usando EXATAMENTE estes três marcadores:
 
-TAREFA DO AGENTE QUANTITATIVO NO SANDBOX:
-1. Utilize Python (code_execution) para abrir e ler 100% das linhas de "/workspace/data/pesquisa_intercept.csv" com csv.reader (usando a 1ª linha como pergunta contexto e da 2ª linha em diante como respostas) e contabilizar "totalRespondents".
-2. Descarte conectores, muletas conversacionais e palavras que apenas repetem a pergunta.
-3. Aglutine sinônimos contextuais, gírias e flexões sob no máximo ${targetMaxClusters} conceitos estratégicos canônicos em português (máximo 2 a 3 palavras por conceito), somando as menções reais em "totalCount", contando quantas linhas/respondentes distintos citam o conceito em "respondentCount", calculando "respondentPct = round(respondentCount / totalRespondents * 100, 1)" e listando até 8 variantes em "synonyms".
-4. Para cada conceito, escreva em "strategicExplanation" um parágrafo analítico FLUIDO (2 a 3 frases em texto corrido natural) explicando o que está contido naquele termo e quais nuances os leitores trouxeram.
-5. Gere o JSON final em Python com json.dumps(..., ensure_ascii=False) e devolva-o em um bloco \`\`\`json com EXATAMENTE esta estrutura (o relatório editorial longo está sendo escrito em paralelo por outro agente, foque 100% na precisão dos clusters e JSON):
-{
-  "executiveSummary": "Síntese quantitativa curta (2 frases) dos termos dominantes no CSV.",
-  "totalRespondents": 120,
-  "removedConnectorsSample": ["termo1", "termo2"],
-  "clusters": [
-    {
-      "canonical": "Conceito Estratégico",
-      "totalCount": 18,
-      "respondentCount": 14,
-      "respondentPct": 11.7,
-      "strategicScore": 95,
-      "category": "Eixo Temático",
-      "strategicExplanation": "Explicação fluida em 2-3 frases contando o que os leitores expressaram neste termo e suas nuances.",
-      "synonyms": [{ "word": "variante1", "count": 11 }, { "word": "variante2", "count": 7 }]
-    }
-  ]
-}`;
+[[SINTESE_EXECUTIVA]]
+Escreva exatamente 2 frases diretas sintetizando o que os participantes responderam à pergunta.
+
+[[RELATORIO_ANALITICO]]
+Escreva um memorando analítico fluido de 4 a 5 parágrafos bem articulados (separados por linha em branco) cobrindo:
+1. O padrão central das respostas diante da pergunta feita.
+2. As nuances internas, argumentos e tensões observadas nas falas reais.
+3. As vozes secundárias, demandas emergentes e alertas relevantes que não aparecem só na contagem bruta.
+4. Um fechamento claro com recomendações práticas aderentes ao objetivo definido no System Prompt.
+
+[[TAXONOMIA_EMERGENTE]]
+Liste de 4 a 7 eixos temáticos orgânicos que emergiram exclusivamente destas respostas (nome do eixo + definição curta do que ele engloba neste conjunto específico), para que a Etapa 2 (Classificador) classifique todos os conceitos da nuvem.`;
 
           try {
-            const agentInteraction = await ai.interactions.create(
+            const qualSandboxInteraction = await ai.interactions.create(
               {
                 agent: "antigravity-preview-09-2026",
                 environment: {
@@ -1080,136 +1240,325 @@ TAREFA DO AGENTE QUANTITATIVO NO SANDBOX:
                     {
                       type: "inline",
                       content: mountedCsvContent,
-                      target: "/workspace/data/pesquisa_intercept.csv",
+                      target: SANDBOX_CSV_PATH,
                     },
                   ],
                 },
-                tools: [{ type: "code_execution" }],
+                system_instruction: effectiveSystemPrompt,
                 agent_config: {
                   type: "antigravity",
-                  model: "gemini-4-neon",
+                  model: "gemini-4-carbon",
                 },
-                input: quantSandboxPrompt,
+                input: qualSandboxPrompt,
               },
               { timeout: HIGH_TIMEOUT_MS }
             );
 
             const extracted = extractStepText(
-              agentInteraction.steps as InteractionStepLike[]
+              qualSandboxInteraction.steps as InteractionStepLike[]
             );
 
-            for (const t of extracted.thoughts.slice(0, 3)) {
+            for (const t of extracted.thoughts.slice(0, 2)) {
               sendEvent({
                 type: "trace",
                 trace: {
-                  phase: "agent-quantitative",
+                  phase: "agent-qualitative",
                   stepType: "thought",
-                  title: "Agente 1 (Sandbox): Raciocínio sobre o CSV",
-                  detail: t.slice(0, 500),
+                  title: "Agente 2 (Antigravity): Reflexão Qualitativa",
+                  detail: t.slice(0, 400),
                 },
               });
             }
 
-            for (const c of extracted.codeCalls) {
+            const rawProse = (
+              extracted.fullOutput ||
+              qualSandboxInteraction.output_text ||
+              ""
+            ).trim();
+
+            if (rawProse) {
+              const { executiveSummary, analyticalReport, emergentTaxonomy } =
+                parseQualitativeSections(rawProse);
+
               sendEvent({
                 type: "trace",
                 trace: {
-                  phase: "agent-quantitative",
-                  stepType: "code_execution",
-                  title: "Agente 1: Execução Python no Sandbox Linux",
-                  detail: `${c.code.slice(0, 350)}\n→ Saída: ${c.output.slice(0, 250)}`,
-                },
-              });
-            }
-
-            const rawOut =
-              extracted.fullOutput || agentInteraction.output_text || "";
-            const parsed = extractJsonFromOutput(rawOut, extracted.codeCalls);
-
-            if (parsed) {
-              sendEvent({
-                type: "trace",
-                trace: {
-                  phase: "agent-quantitative",
-                  stepType: "status",
+                  phase: "agent-qualitative",
+                  stepType: "reflection_output",
                   title:
-                    "Agente 1 Concluído: CSV Auditado em Python & JSON Estruturado",
-                  detail: `${Array.isArray(parsed.clusters) ? parsed.clusters.length : 0} conceitos canônicos validados no Sandbox.`,
+                    "Agente 2 Concluído (Antigravity): Relatório & Taxonomia Emergente",
+                  detail: analyticalReport.slice(0, 480),
                 },
               });
+
               return {
-                parsed,
-                interactionId: agentInteraction.id || null,
-                usedSandbox: true,
+                executiveSummary,
+                analyticalReport,
+                emergentTaxonomy,
+                step1Reflection:
+                  extracted.thoughts.join("\n\n").slice(0, 4000) ||
+                  analyticalReport,
+                interactionId: qualSandboxInteraction.id || null,
               };
             }
-          } catch (sandboxErr: unknown) {
-            const sbMsg =
-              sandboxErr instanceof Error
-                ? sandboxErr.message
-                : String(sandboxErr);
+          } catch (qualSbErr: unknown) {
+            const msg =
+              qualSbErr instanceof Error
+                ? qualSbErr.message
+                : String(qualSbErr);
             console.warn(
-              "Aviso no Sandbox Antigravity (Agente 1), prosseguindo com Code Execution direto:",
-              sbMsg
+              "Aviso no Agente 2 Antigravity, alternando para modelo direto (gemini-4-carbon):",
+              msg
             );
             sendEvent({
               type: "trace",
               trace: {
-                phase: "agent-quantitative",
+                phase: "agent-qualitative",
                 stepType: "status",
-                title:
-                  "Agente 1: Alternando para Python Code Execution direto",
-                detail:
-                  "Mantendo o Agente Qualitativo em paralelo enquanto o Agente 1 finaliza a contagem e o JSON...",
+                title: "Agente 2: Alternando para Gemini 4 Carbon direto",
+                detail: msg.slice(0, 220),
               },
             });
           }
         }
 
-        return runQuantitativeCodeExecution();
+        return runQualitativeDirect();
       };
 
       // =========================================================================
-      // EXECUÇÃO EM PARALELO DOS 2 AGENTES + FUSÃO FINAL
+      // EXECUÇÃO PARALELA DA ETAPA 1 (AGENTE 1 QUANTITATIVO + AGENTE 2 QUALITATIVO)
       // =========================================================================
-      const [qualResult, quantResult] = await Promise.all([
-        runQualitativeAgent(),
+      const [quantResult, qualResult] = await Promise.all([
         runQuantitativeAgent(),
+        runQualitativeAgent(),
       ]);
 
-      const mergedClusters = Array.isArray(quantResult.parsed.clusters)
-        ? quantResult.parsed.clusters
+      // =========================================================================
+      // ETAPA 2 · CLASSIFICADOR NA MESMA SESSÃO ANTIGRAVITY
+      // Combina a auditoria Python (data/pesquisa.csv + data/quant_audit.json)
+      // com o relatório e a taxonomia emergente do Agente 2 para classificar
+      // sinônimos, categorias emergentes, subtemas, nuances e citações reais.
+      // =========================================================================
+      sendEvent({
+        type: "trace",
+        trace: {
+          phase: "stage2-classifier",
+          stepType: "status",
+          title:
+            quantResult.usedSandbox && quantResult.interactionId
+              ? "Etapa 2 — Classificador na Mesma Sessão Antigravity"
+              : "Etapa 2 — Classificador & Estruturador Final",
+          detail:
+            "Cruzando a auditoria quantitativa com a taxonomia emergente do Agente 2 para classificar conceitos, subtemas, nuances e citações literais.",
+        },
+      });
+
+      const buildClassifierPrompt = (includeRawCorpus: boolean) => `ETAPA 2 — CLASSIFICAÇÃO E ESTRUTURAÇÃO FINAL DA WORD CLOUD
+
+PERGUNTA GERADORA DA PESQUISA:
+"${effectiveQuestion}"
+
+PALAVRAS BLOQUEADAS PELO ANALISTA:
+${(customStopwords || []).join(", ") || "Nenhuma"}
+
+SÍNTESE & TAXONOMIA EMERGENTE PRODUZIDA PELO AGENTE 2 (QUALITATIVO):
+---
+Síntese Executiva:
+${qualResult.executiveSummary}
+
+Taxonomia Emergente Descoberta nas Respostas:
+${qualResult.emergentTaxonomy || "(Use os eixos temáticos presentes no Relatório Analítico abaixo.)"}
+
+Relatório Analítico:
+${qualResult.analyticalReport}
+---
+
+AUDITORIA QUANTITATIVA DO AGENTE 1:
+${quantResult.auditSummary.slice(0, 16000)}
+
+${includeRawCorpus ? `\nCORPUS PARA VERIFICAÇÃO DE CITAÇÕES:\n${fullCorpusPayload.slice(0, 250000)}\n` : ""}
+
+SUA MISSÃO COMO CLASSIFICADOR (USE PYTHON SOBRE "${SANDBOX_CSV_PATH}" SE ESTIVER NO SANDBOX):
+1. Selecione até ${targetMaxClusters} conceitos canônicos (1 a 3 palavras cada) que representem fielmente o que os participantes responderam à pergunta "${effectiveQuestion}". Descarte conectores e palavras que apenas repetem o enunciado da pergunta.
+2. Classifique cada conceito em uma "category" escolhida exclusivamente dentre os eixos da Taxonomia Emergente acima (NUNCA invente categorias fixas de outros temas).
+3. Para cada conceito, verifique via Python em "${SANDBOX_CSV_PATH}" (ou na auditoria acima):
+   - "totalCount": soma exata das ocorrências de todos os sinônimos aglutinados
+   - "respondentCount": quantidade exata de respostas/linhas únicas que mencionam o conceito ou algum de seus sinônimos
+   - "respondentPct": round(respondentCount / totalRespondents * 100, 1)
+   - "synonyms": até 8 variantes reais encontradas com suas contagens
+   - "contexts": 2 a 3 trechos literais curtos extraídos diretamente das respostas reais
+   - "strategicExplanation": explicação analítica fluida (2 a 3 frases) específica para ESTE conceito e baseada no que os participantes realmente disseram
+   - "subthemes": 2 a 4 subtemas internos reais observados nas respostas deste conceito (com label, weightLabel com contagem/percentual real, e description)
+   - "nuances": 2 a 4 nuances qualitativas reais observadas nas falas sobre este conceito
+   - "associatedThemes": 2 a 4 outros conceitos/temas citados junto a este nas respostas
+4. Imprima JSON 100% válido via json.dumps(..., ensure_ascii=False) dentro de um bloco \`\`\`json seguindo EXATAMENTE esta estrutura:
+{
+  "executiveSummary": "Síntese executiva curta (2 frases).",
+  "totalRespondents": 120,
+  "removedConnectorsSample": ["termo1", "termo2"],
+  "clusters": [
+    {
+      "canonical": "Conceito Canônico",
+      "totalCount": 18,
+      "respondentCount": 14,
+      "respondentPct": 11.7,
+      "strategicScore": 95,
+      "category": "Eixo Temático Emergente",
+      "strategicExplanation": "Explicação específica baseada nas respostas reais.",
+      "synonyms": [{ "word": "variante1", "count": 11 }, { "word": "variante2", "count": 7 }],
+      "contexts": ["Trecho literal 1 das respostas.", "Trecho literal 2 das respostas."],
+      "nuances": ["Nuance real 1 observada nas respostas.", "Nuance real 2."],
+      "subthemes": [
+        { "label": "Subtema Real 1", "weightLabel": "6 de 14 respostas (42.9%)", "description": "Descrição fiel ao conteúdo das respostas." }
+      ],
+      "associatedThemes": ["Tema Adjacente 1", "Tema Adjacente 2"]
+    }
+  ]
+}`;
+
+      let classifierParsed: Record<string, unknown> | null = null;
+      let finalSessionId: string | null = quantResult.interactionId;
+      let finalUsedSandbox = false;
+
+      if (quantResult.usedSandbox && quantResult.interactionId) {
+        try {
+          const stage2Interaction = await ai.interactions.create(
+            {
+              agent: "antigravity-preview-09-2026",
+              previous_interaction_id: quantResult.interactionId,
+              environment: "remote",
+              system_instruction: effectiveSystemPrompt,
+              agent_config: {
+                type: "antigravity",
+                model: "gemini-4-neon",
+              },
+              input: buildClassifierPrompt(false),
+            },
+            { timeout: HIGH_TIMEOUT_MS }
+          );
+
+          const stage2Extracted = extractStepText(
+            stage2Interaction.steps as InteractionStepLike[]
+          );
+
+          for (const c of stage2Extracted.codeCalls.slice(0, 3)) {
+            sendEvent({
+              type: "trace",
+              trace: {
+                phase: "stage2-classifier",
+                stepType: "code_execution",
+                title: "Etapa 2 (Antigravity): Classificação Python na Sessão",
+                detail: `${c.code.slice(0, 300)}\n→ Saída: ${c.output.slice(0, 260)}`,
+              },
+            });
+          }
+
+          const rawStage2Out =
+            stage2Extracted.fullOutput || stage2Interaction.output_text || "";
+          const parsedStage2 = extractJsonFromOutput(
+            rawStage2Out,
+            stage2Extracted.codeCalls
+          );
+
+          if (parsedStage2) {
+            classifierParsed = parsedStage2;
+            finalSessionId = stage2Interaction.id || quantResult.interactionId;
+            finalUsedSandbox = true;
+            sendEvent({
+              type: "trace",
+              trace: {
+                phase: "stage2-classifier",
+                stepType: "status",
+                title:
+                  "Etapa 2 Concluída (Sessão Antigravity): Classificação & JSON Auditados",
+                detail: `${Array.isArray(parsedStage2.clusters) ? parsedStage2.clusters.length : 0} conceitos classificados em eixos emergentes.`,
+              },
+            });
+          }
+        } catch (stage2Err: unknown) {
+          console.warn(
+            "Aviso no Classificador Etapa 2 (Antigravity), consolidando via JSON estruturado:",
+            stage2Err instanceof Error ? stage2Err.message : String(stage2Err)
+          );
+        }
+      }
+
+      if (!classifierParsed) {
+        const fallbackClassifierInteraction = await ai.interactions.create(
+          {
+            model: "gemini-4-neon",
+            system_instruction: effectiveSystemPrompt,
+            generation_config: {
+              thinking_level: "medium",
+            },
+            input: buildClassifierPrompt(true),
+            response_format: classifierResponseFormat,
+          },
+          { timeout: HIGH_TIMEOUT_MS }
+        );
+
+        const fbExtracted = extractStepText(
+          fallbackClassifierInteraction.steps as InteractionStepLike[]
+        );
+        const rawFbJson = (
+          fbExtracted.fullOutput ||
+          fallbackClassifierInteraction.output_text ||
+          ""
+        ).trim();
+        classifierParsed =
+          parseAndRepairGeminiJson<Record<string, unknown>>(rawFbJson);
+        finalSessionId =
+          fallbackClassifierInteraction.id ||
+          quantResult.interactionId ||
+          qualResult.interactionId;
+
+        sendEvent({
+          type: "trace",
+          trace: {
+            phase: "stage2-classifier",
+            stepType: "status",
+            title: "Etapa 2 Concluída: Classificação Estruturada",
+            detail: `${Array.isArray(classifierParsed.clusters) ? classifierParsed.clusters.length : 0} conceitos classificados em eixos emergentes.`,
+          },
+        });
+      }
+
+      const mergedClusters = Array.isArray(classifierParsed.clusters)
+        ? classifierParsed.clusters
         : [];
       const mergedExecutiveSummary =
         qualResult.executiveSummary ||
-        (typeof quantResult.parsed.executiveSummary === "string"
-          ? quantResult.parsed.executiveSummary
-          : "Análise concluída pelos dois agentes especialistas.");
+        (typeof classifierParsed.executiveSummary === "string"
+          ? classifierParsed.executiveSummary
+          : "Análise concluída pelos agentes.");
 
       sendEvent({
         type: "trace",
         trace: {
           phase: "dual-agent-merge",
           stepType: "status",
-          title: "Fusão Concluída: Quantitativo (Python/JSON) + Qualitativo (High Thinking)",
-          detail: `Unificados ${mergedClusters.length} conceitos verificados pelo Agente 1 com o Relatório Analítico profundo produzido pelo Agente 2.`,
+          title: finalUsedSandbox
+            ? "Pipeline Antigravity Concluído (2 Agentes + Classificador)"
+            : "Pipeline Concluído (2 Agentes + Classificador)",
+          detail: `${mergedClusters.length} conceitos classificados dinamicamente sem temas pré-fixados.`,
         },
       });
 
       sendEvent({
         type: "result",
         data: {
-          ...quantResult.parsed,
+          ...classifierParsed,
           clusters: mergedClusters,
           executiveSummary: mergedExecutiveSummary,
           analyticalReport: qualResult.analyticalReport,
           step1Reflection: qualResult.step1Reflection,
           quantInteractionId: quantResult.interactionId,
           qualInteractionId: qualResult.interactionId,
-          lastInteractionId:
-            quantResult.interactionId || qualResult.interactionId,
-          truncatedForQualitative,
-          sourceMode: quantResult.usedSandbox
+          sessionInteractionId: finalSessionId,
+          lastInteractionId: finalSessionId,
+          truncatedForQualitative:
+            truncatedForQualitative && !finalUsedSandbox,
+          sourceMode: finalUsedSandbox
             ? "antigravity-sandbox"
             : "interactions-2step",
         },
@@ -1232,9 +1581,8 @@ TAREFA DO AGENTE QUANTITATIVO NO SANDBOX:
   /**
    * POST /api/inspect-cluster-nuances
    * On-demand deep-dive when clicking a specific term in the Word Cloud.
-   * Chains from `previousInteractionId` (when available) via `ai.interactions.create`
-   * to extract granular nuances, subthemes (e.g., indigenous peoples, agribusiness, militias),
-   * and answer custom analyst questions about that specific concept.
+   * Chains in the active Antigravity session (when available) or falls back to
+   * structured Gemini 4 Neon reasoning — zero hardcoded topic examples.
    */
   app.post("/api/inspect-cluster-nuances", requireAuth, async (req, res) => {
     try {
@@ -1247,19 +1595,21 @@ TAREFA DO AGENTE QUANTITATIVO NO SANDBOX:
         systemPrompt,
         customFocusQuestion,
         previousInteractionId,
+        sourceMode,
       } = req.body;
 
-      if (!process.env.GEMINI_API_KEY) {
+      const { apiKey } = appSettingsStore.getEffectiveGeminiApiKey();
+      if (!apiKey) {
         res.status(500).json({
           error:
-            "Chave GEMINI_API_KEY não configurada no servidor. Verifique Settings > Secrets.",
+            "Chave GEMINI_API_KEY não configurada no servidor. Configure em Módulo Admin → Configuração da API Gemini ou defina GEMINI_API_KEY.",
         });
         return;
       }
 
       const effectiveSystemPrompt =
         (systemPrompt || "").trim() ||
-        "Você é um analista sênior de inteligência editorial do Intercept Brasil.";
+        "Você é um analista sênior de pesquisa qualitativa. Analise estritamente o que os respondentes disseram à luz da pergunta geradora e do contexto fornecido.";
 
       const synonymListStr = (synonyms as { word: string; count: number }[])
         .map((s) => `${s.word} (${s.count}x)`)
@@ -1268,23 +1618,24 @@ TAREFA DO AGENTE QUANTITATIVO NO SANDBOX:
       const promptInput = `APROFUNDAMENTO ESTRATÉGICO DE CONCEITO DA WORD CLOUD:
 Conceito Selecionado pelo Analista: "${canonical}" (Eixo: ${category})
 Sinônimos e Variações Aglutinados neste Conceito: ${synonymListStr}
-Pergunta Geradora da Pesquisa: "${surveyQuestion || "Questão aberta da pesquisa Intercept Brasil"}"
+Pergunta Geradora da Pesquisa: "${surveyQuestion || "Questão aberta da pesquisa"}"
 ${
   customFocusQuestion
     ? `PERGUNTA ESPECÍFICA DO ANALISTA SOBRE ESTE TERMO: "${customFocusQuestion}"`
     : ""
 }
 
-RESPOSTAS DOS LEITORES QUE MENCIONAM ESTE CONCEITO E SEUS SINÔNIMOS:
+TRECHOS DAS RESPOSTAS QUE MENCIONAM ESTE CONCEITO E SEUS SINÔNIMOS:
 """
 ${(matchingResponses as string[]).join("\n---\n").slice(0, 120000)}
 """
 
 TAREFA:
-Analise profundamente todas as menções acima ao conceito "${canonical}" e extraia:
-1. As nuances qualitativas exatas (quais ângulos, críticas, denúncias ou demandas específicas os leitores trazem dentro deste tema).
-2. Os subtemas internos e ramificações (ex: se for Meio Ambiente, quanto se refere a Povos Indígenas, Agronegócio, Garimpo, Eventos Extremos; se for Segurança/Crime Organizado, quanto se refere a Milícias, Letalidade Policial, Sistema Prisional, etc.).
-3. Os temas correlacionados e um direcionamento editorial direto (ou resposta direta à pergunta específica do analista).`;
+Analise profundamente apenas as evidências reais presentes nas respostas (e no arquivo data/pesquisa.csv da sessão, se estiver no sandbox) para o conceito "${canonical}" e devolva JSON válido com:
+1. "deepDiveSummary": síntese analítica aprofundada explicando o que os respondentes realmente disseram ao acionar este conceito (e resposta direta à pergunta específica do analista, se houver).
+2. "nuances": 3 a 5 nuances qualitativas exatas observadas nas falas (sem inventar ou extrapolar temas ausentes).
+3. "subthemes": 2 a 4 subtemas internos reais que compõem as menções a este conceito (com "label", "weightLabel" e "description").
+4. "associatedThemes": 2 a 4 temas ou conceitos adjacentes citados junto a este nas respostas.`;
 
       const prevId =
         typeof previousInteractionId === "string" &&
@@ -1292,14 +1643,14 @@ Analise profundamente todas as menções acima ao conceito "${canonical}" e extr
           ? previousInteractionId.trim()
           : undefined;
 
-      const ai = getAiClient();
+      const ai = getAiClient(apiKey);
       const deepDiveResponseFormat = {
         type: Type.OBJECT,
         properties: {
           deepDiveSummary: {
             type: Type.STRING,
             description:
-              "Síntese analítica aprofundada sobre o que os leitores realmente dizem ao acionar este conceito (e resposta à pergunta específica do analista, se houver).",
+              "Síntese analítica aprofundada sobre o que os respondentes realmente dizem ao acionar este conceito (e resposta à pergunta específica do analista, se houver).",
           },
           nuances: {
             type: Type.ARRAY,
@@ -1310,7 +1661,7 @@ Analise profundamente todas as menções acima ao conceito "${canonical}" e extr
           subthemes: {
             type: Type.ARRAY,
             description:
-              "3 a 4 subtemas internos que compõem as menções a este conceito.",
+              "2 a 4 subtemas internos reais que compõem as menções a este conceito.",
             items: {
               type: Type.OBJECT,
               properties: {
@@ -1318,7 +1669,7 @@ Analise profundamente todas as menções acima ao conceito "${canonical}" e extr
                 weightLabel: {
                   type: Type.STRING,
                   description:
-                    "Peso relativo ou frequência estimada nos trechos.",
+                    "Peso relativo ou frequência real observada nos trechos.",
                 },
                 description: { type: Type.STRING },
               },
@@ -1329,7 +1680,7 @@ Analise profundamente todas as menções acima ao conceito "${canonical}" e extr
             type: Type.ARRAY,
             items: { type: Type.STRING },
             description:
-              "Temas adjacentes frequentemente citados na mesma frase.",
+              "Temas adjacentes frequentemente citados junto a este conceito.",
           },
         },
         required: [
@@ -1340,12 +1691,58 @@ Analise profundamente todas as menções acima ao conceito "${canonical}" e extr
         ],
       };
 
+      if (sourceMode === "antigravity-sandbox" && prevId) {
+        try {
+          const antigravityDeepDive = await ai.interactions.create(
+            {
+              agent: "antigravity-preview-09-2026",
+              previous_interaction_id: prevId,
+              environment: "remote",
+              system_instruction: effectiveSystemPrompt,
+              agent_config: {
+                type: "antigravity",
+                model: "gemini-4-neon",
+              },
+              input: `${promptInput}\n\nUse Python em "data/pesquisa.csv" se precisar conferir todos os trechos literais e devolva APENAS um bloco \`\`\`json com as chaves: "deepDiveSummary", "nuances", "subthemes", "associatedThemes".`,
+            },
+            { timeout: 180000 }
+          );
+
+          const extractedAg = extractStepText(
+            antigravityDeepDive.steps as InteractionStepLike[]
+          );
+          const rawAg = (
+            extractedAg.fullOutput ||
+            antigravityDeepDive.output_text ||
+            ""
+          ).trim();
+          const cleanedFence = rawAg.match(/```json\s*([\s\S]*?)\s*```/i)?.[1] || rawAg;
+          const parsedAg =
+            parseAndRepairGeminiJson<Record<string, unknown>>(cleanedFence);
+
+          if (parsedAg && typeof parsedAg.deepDiveSummary === "string") {
+            res.json({
+              ...parsedAg,
+              interactionId: antigravityDeepDive.id || prevId,
+            });
+            return;
+          }
+        } catch (agDeepErr: unknown) {
+          console.warn(
+            "Aviso no deep-dive Antigravity, alternando para gemini-4-neon direto:",
+            agDeepErr instanceof Error ? agDeepErr.message : String(agDeepErr)
+          );
+        }
+      }
+
       let interaction;
       try {
         interaction = await ai.interactions.create(
           {
             model: "gemini-4-neon",
-            ...(prevId ? { previous_interaction_id: prevId } : {}),
+            ...(prevId && sourceMode !== "antigravity-sandbox"
+              ? { previous_interaction_id: prevId }
+              : {}),
             system_instruction: effectiveSystemPrompt,
             generation_config: {
               thinking_level: "medium",

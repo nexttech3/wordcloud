@@ -12,16 +12,16 @@ O **LéxicoNuvem** é uma aplicação web full-stack desenvolvida para análise 
 - **Contextualização Editorial Configurável**:
   - Campo de **System Prompt** editável (com preset *Padrão Intercept*) e **Pergunta Geradora** para instruir os agentes a ignorar ecos do enunciado e agrupar termos sob eixos editoriais relevantes.
   - Remoção automática de conectores, preposições e muletas conversacionais em português, além de lista de palavras bloqueadas customizáveis pelo analista.
-- **Arquitetura de 2 Agentes Especialistas em Paralelo**:
-  - **Agente 1 — Quantitativo & Estruturador JSON (Python)**: executa código Python (`code_execution` em Sandbox Linux ou execução direta) para ler 100% das respostas, auditar contagens de menções e respondentes únicos (`respondentCount`, `respondentPct`), aglutinar sinônimos/variações em até 60 conceitos canônicos, redigir explicações fluidas por conceito e gerar JSON válido via `json.dumps()`.
-  - **Agente 2 — Qualitativo Sênior (`gemini-4-carbon`, `thinking_level: "high"`)**: roda simultaneamente em prosa editorial livre (sem restrição rígida de schema JSON) para preservar capacidade máxima de reflexão e redigir a **Síntese Executiva** e o **Relatório Analítico Fluido** (4 a 5 parágrafos).
-  - **Fusão Unificada**: ao término de ambos (`Promise.all`), o servidor combina os clusters verificados pelo Agente 1 com o relatório qualitativo profundo do Agente 2 em uma única entrega, exibindo em tempo real o painel de rastreamento (*proof of work*) via streaming NDJSON.
-  - **Timeouts Altos & Keep-Alive**: timeout de **5 minutos (`300.000 ms`)** por agente na análise principal, **3 minutos (`180.000 ms`)** no aprofundamento por conceito e *heartbeats* a cada 3,5 segundos para evitar queda de conexão em análises longas.
+- **Arquitetura Antigravity em 2 Etapas (2 Agentes + Classificador na Mesma Sessão)**:
+  - **Etapa 1 — Agente 1 (Quantitativo · `antigravity-preview-09-2026` / `gemini-4-neon`)**: lê 100% do arquivo `data/pesquisa.csv` em Python, extrai a pergunta geradora da 1ª linha, remove conectores e ecos do enunciado, e calcula contagens de menções, respondentes únicos (`respondentCount`, `respondentPct`), n-gramas e coocorrências.
+  - **Etapa 1 — Agente 2 (Qualitativo · `antigravity-preview-09-2026` / `gemini-4-carbon`)**: roda em paralelo sobre o mesmo CSV guiado pelo **System Prompt** e pela pergunta do cabeçalho (sem categorias ou temas pré-fixados), redigindo a **Síntese Executiva**, o **Relatório Analítico Fluido** e a **Taxonomia Emergente**.
+  - **Etapa 2 — Classificador na Mesma Sessão Antigravity**: encadeado via `previous_interaction_id` na sessão do Agente 1 (`environment: "remote"`), cruza a auditoria Python com a taxonomia emergente do Agente 2 para aglutinar sinônimos, classificar em eixos dinâmicos e extrair subtemas, nuances e citações reais em JSON verificado.
+  - **Timeouts Altos & Keep-Alive**: timeout de **5 minutos (`300.000 ms`)** por etapa na análise principal, **3 minutos (`180.000 ms`)** no aprofundamento por conceito e *heartbeats* a cada 3,5 segundos para evitar queda de conexão em análises longas.
 - **Estúdio Interativo de Word Cloud & Inspeção de Nuances**:
   - Customização de paleta editorial, tipografia, geometria (espiral arquimediana/retangular), orientação, escala, **métrica de peso (respondentes únicos vs. menções totais)**, espaçamento e contador de sinônimos.
-  - Clique em qualquer conceito da nuvem para inspecionar sinônimos aglutinados, subtemas internos, nuances qualitativas, temas correlacionados e trechos originais, fazer **aglutinação manual** entre conceitos ou solicitar um **Aprofundamento de Nuances** (com pergunta específica do analista, ancorado no `interactionId` da análise base).
+  - Clique em qualquer conceito da nuvem para inspecionar sinônimos aglutinados, subtemas internos, nuances qualitativas, temas correlacionados e trechos originais, fazer **aglutinação manual** entre conceitos ou solicitar um **Aprofundamento com IA** diretamente na sessão Antigravity ativa.
 - **Biblioteca de Análises Salvas & Exportação Completa**:
-  - Salvamento compartilhado com a equipe (via backend + Firebase Firestore) para retomar pesquisas anteriores.
+  - Salvamento compartilhado com a equipe (via backend SQLite + Firebase Firestore) para retomar pesquisas anteriores.
   - Exportação da nuvem em **SVG / PNG** e do relatório completo em **Markdown (`.md`)**, **Tabela (`.csv`)** e **JSON (`.json`)**.
 
 ---
@@ -31,8 +31,8 @@ O **LéxicoNuvem** é uma aplicação web full-stack desenvolvida para análise 
 ### Stack Utilizada
 - **Frontend**: React 19, TypeScript, Vite 8, Tailwind CSS 4, Lucide Icons.
 - **Backend**: Node.js 22+ com Express (`server.ts`), rodando em modo desenvolvimento via `tsx` com `vite.middlewares` e em produção diretamente com `node server.ts` servindo o build estático `dist/`.
-- **IA (Server-Side)**: SDK `@google/genai` (Interactions API em `v1beta`), sempre invocado exclusivamente pelo servidor — a `GEMINI_API_KEY` nunca é exposta ao navegador.
-- **Banco de Dados & Regras**: Firebase Firestore (`firebase` v13) com regras declarativas em `firestore.rules` validadas por `@firebase/eslint-plugin-security-rules`.
+- **IA (Server-Side)**: SDK `@google/genai` (Interactions API em `v1beta` + Antigravity Managed Agent `antigravity-preview-09-2026`), sempre invocado exclusivamente pelo servidor — a `GEMINI_API_KEY` nunca é exposta ao navegador.
+- **Banco de Dados & Regras**: SQLite nativo (`node:sqlite`) no servidor + Firebase Firestore (`firebase` v13) com regras declarativas em `firestore.rules` validadas por `@firebase/eslint-plugin-security-rules`.
 
 ### Fluxo da Análise (`/api/analyze-corpus`)
 
@@ -44,18 +44,17 @@ O **LéxicoNuvem** é uma aplicação web full-stack desenvolvida para análise 
                         │
         ┌───────────────┴────────────────┐
         ▼                                ▼
-  Agente 1 (Quantitativo)         Agente 2 (Qualitativo Sênior)
-  Python Code Execution /         gemini-4-carbon (thinking_level: "high")
-  Sandbox Linux (gemini-4-neon)   Prosa livre (sem schema JSON rígido)
-  • Lê 100% do CSV                • Lê 100% do CSV + Pergunta
-  • Conta e aglutina sinônimos    • Reflexão qualitativa profunda
-  • Serializa JSON (json.dumps)   • Síntese Executiva + Relatório Fluido
-  • Timeout: 300s                 • Timeout: 300s
+  Etapa 1 · Agente 1               Etapa 1 · Agente 2
+  Antigravity (gemini-4-neon)      Antigravity (gemini-4-carbon)
+  • Lê 100% de data/pesquisa.csv   • Lê respostas + System Prompt
+  • Conta menções e respondentes   • Síntese + Relatório Analítico
+  • Auditoria quantitativa Python  • Descobre Taxonomia Emergente
         │                                │
         └───────────────┬────────────────┘
                         ▼
-             Fusão Final (Promise.all)
-    Clusters Verificados + Relatório High Thinking
+   Etapa 2 · Classificador (mesma sessão Antigravity via previous_interaction_id)
+   • Classifica em categorias emergentes (sem nada fixo)
+   • Aglutina sinônimos e extrai subtemas, nuances e citações reais
 ```
 
 ---
@@ -64,10 +63,10 @@ O **LéxicoNuvem** é uma aplicação web full-stack desenvolvida para análise 
 
 - **Controle de Acesso Obrigatório & Rate Limiting**: toda a interface e rotas `/api/*` exigem autenticação via e-mail e senha, com proteção contra força bruta (`SlidingWindowRateLimiter`, HTTP `429`) em `/api/auth/login` e `/api/auth/setup-admin`.
 - **Criptografia, Persistência & Sessões**: senhas são armazenadas com hash `crypto.scrypt` + *salt* aleatório e comparação resistente a *timing attacks* (`timingSafeEqual`) em banco SQLite (`node:sqlite`, configurável via `DATA_DIR`). Sessões utilizam cookie `HttpOnly; SameSite=Lax` (`lexiconuvem_session`) e/ou token Bearer em memória React (nunca em `localStorage` ou `sessionStorage`).
-- **Firestore Restrito à Equipe**: as regras em `firestore.rules` exigem `isTeamMember()` (e-mail verificado `@tibinvestiga.com.br` ou cadastro explícito em `/admins` ou `/teamMembers`), bloqueando acesso de contas externas.
-- **Bootstrap & Módulo Admin**:
+- **Firestore para Análises Salvas**: as regras em `firestore.rules` exigem `isSignedIn()` (`request.auth != null && request.auth.token.email_verified == true`), permitindo que qualquer login Firebase/Google verificado leia/liste análises `visibility == 'team'` e crie ou gerencie suas próprias análises com validação estrita de schema.
+- **Bootstrap, Módulo Admin & Chave Gemini**:
   - Caso `ADMIN_EMAIL` e `ADMIN_PASSWORD` não estejam definidos nos Secrets do ambiente, o primeiro acesso exibe uma tela única para definição da senha do administrador inicial (`pedro.resende@tibinvestiga.com.br`).
-  - Administradores podem criar, alterar senha e remover contas da equipe pelo **Módulo Admin**.
+  - Administradores podem criar, alterar senha e remover contas da equipe, além de configurar, testar e remover a chave `GEMINI_API_KEY` diretamente no **Módulo Admin** (persistida apenas no SQLite do servidor).
 - **Anti-Indexação (Privacidade Editorial)**:
   - Arquivo `/public/robots.txt` e rota `/robots.txt` com `Disallow: /` para todos os crawlers.
   - Meta tags `<meta name="robots" content="noindex, nofollow, noarchive, nosnippet, noimageindex">` no `index.html`.
@@ -129,6 +128,10 @@ O **LéxicoNuvem** é uma aplicação web full-stack desenvolvida para análise 
 | `POST` | `/api/admin/users` | Admin | Cria novo usuário da equipe (`admin` ou `analyst`). |
 | `PATCH` / `POST` | `/api/admin/users/:id/password` | Admin | Atualiza senha de um usuário e revoga sessões ativas. |
 | `DELETE` | `/api/admin/users/:id` | Admin | Remove conta de usuário da equipe. |
+| `GET` | `/api/admin/gemini-config` | Admin | Consulta status e origem (`admin-ui`, `env`, `none`) da chave Gemini mascarada. |
+| `PUT` | `/api/admin/gemini-config` | Admin | Salva a chave `GEMINI_API_KEY` no banco SQLite do servidor. |
+| `DELETE` | `/api/admin/gemini-config` | Admin | Remove a chave salva pelo painel admin (voltando à variável de ambiente, se existir). |
+| `POST` | `/api/admin/gemini-config/test` | Admin | Valida conexão com a API Gemini sem consumir tokens de geração. |
 | `GET` | `/api/saved-analyses` | Sessão | Lista análises compartilhadas (`team`) e privadas do autor. |
 | `POST` | `/api/saved-analyses` | Sessão | Salva ou atualiza uma análise completa (valida autoria/admin). |
 | `DELETE` | `/api/saved-analyses/:id` | Sessão | Remove uma análise salva (autor ou admin). |
@@ -142,7 +145,7 @@ O **LéxicoNuvem** é uma aplicação web full-stack desenvolvida para análise 
 ### Variáveis de Ambiente
 Consulte `.env.example` (em produção / AI Studio, configure via **Settings > Secrets**):
 
-- `GEMINI_API_KEY` *(obrigatória)*: chave da Gemini API utilizada exclusivamente no servidor.
+- `GEMINI_API_KEY` *(opcional se configurada no Módulo Admin)*: chave da Gemini API utilizada exclusivamente no servidor.
 - `APP_URL` *(injetada em produção)*: URL pública do serviço Cloud Run.
 - `ADMIN_EMAIL` *(opcional)*: e-mail do administrador master (sobrescreve o bootstrap inicial).
 - `ADMIN_PASSWORD` *(opcional)*: senha do administrador master.

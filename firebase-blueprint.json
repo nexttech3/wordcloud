@@ -119,30 +119,6 @@
         }
       },
       "required": ["uid", "grantedBy", "createdAt"]
-    },
-    "TeamMemberRole": {
-      "title": "TeamMemberRole",
-      "description": "Explicit team member allowlist entry keyed by Firebase UID.",
-      "type": "object",
-      "properties": {
-        "uid": {
-          "type": "string",
-          "minLength": 1,
-          "maxLength": 128,
-          "pattern": "^[a-zA-Z0-9_\\-]+$"
-        },
-        "grantedBy": {
-          "type": "string",
-          "minLength": 1,
-          "maxLength": 128,
-          "pattern": "^[a-zA-Z0-9_\\-]+$"
-        },
-        "createdAt": {
-          "type": "string",
-          "format": "date-time"
-        }
-      },
-      "required": ["uid", "grantedBy", "createdAt"]
     }
   },
   "firestore": {
@@ -153,10 +129,6 @@
     "/admins/{adminUid}": {
       "schema": { "$ref": "#/entities/AdminRole" },
       "description": "Trusted collection of administrator UIDs."
-    },
-    "/teamMembers/{memberUid}": {
-      "schema": { "$ref": "#/entities/TeamMemberRole" },
-      "description": "Trusted allowlist of authorized external team member UIDs."
     }
   }
 }

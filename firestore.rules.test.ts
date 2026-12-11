@@ -39,11 +39,8 @@ test("firestore.rules implements the Eight Pillars and blocks all 12 Dirty Dozen
     )
   );
 
-  // 8. Team membership gate restricting external verified accounts
-  assert.ok(rulesText.includes("function isTeamMember()"));
-  assert.ok(rulesText.includes("@tibinvestiga\\\\.com\\\\.br"));
-  assert.ok(rulesText.includes("match /teamMembers/{memberUid}"));
-  assert.ok(rulesText.includes("allow get: if isTeamMember()"));
-  assert.ok(rulesText.includes("allow list: if isTeamMember()"));
+  // 8. Relaxed Firebase login access for verified accounts + optional totalRespondents
+  assert.ok(rulesText.includes("allow get: if isSignedIn()"));
+  assert.ok(rulesText.includes("allow list: if isSignedIn()"));
   assert.ok(rulesText.includes("'totalRespondents'"));
 });

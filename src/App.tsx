@@ -1,21 +1,16 @@
 import React, { lazy, Suspense, useEffect, useMemo, useState } from "react";
 import {
   AnalysisConfig,
-  analyzePortugueseCorpus,
-  buildFluidAnalyticalReport,
-  buildGeneralStrategicFindings,
   ClusterSubtheme,
-  extractContextualNuancesForCluster,
+  computeCorpusStats,
   InteractionStepTrace,
   mergeTwoClusters,
+  sentenceMatchesWords,
   UploadedCsvFile,
   WordCluster,
 } from "./utils/portugueseNlp";
 import { CloudDesignConfig } from "./utils/cloudLayout";
-import {
-  DEFAULT_INTERCEPT_SYSTEM_PROMPT,
-  SAMPLE_CORPORA,
-} from "./utils/sampleCorpora";
+import { DEFAULT_INTERCEPT_SYSTEM_PROMPT } from "./utils/sampleCorpora";
 import { CorpusInputPanel } from "./components/CorpusInputPanel";
 import { DesignStudioBar } from "./components/DesignStudioBar";
 import { WordCloudCanvas } from "./components/WordCloudCanvas";
@@ -35,7 +30,6 @@ import {
   BookmarkCheck,
   BrainCircuit,
   LogOut,
-  RotateCcw,
   Shield,
 } from "lucide-react";
 
@@ -127,12 +121,12 @@ export default function App() {
     setIsSavedAnalysesModalOpen(false);
   };
 
-  const [corpusText, setCorpusText] = useState<string>(SAMPLE_CORPORA[0].text);
+  const [corpusText, setCorpusText] = useState<string>("");
   const [uploadedCsv, setUploadedCsv] = useState<UploadedCsvFile | null>(null);
 
   const [analysisConfig, setAnalysisConfig] = useState<AnalysisConfig>({
     systemPrompt: DEFAULT_INTERCEPT_SYSTEM_PROMPT,
-    surveyQuestion: SAMPLE_CORPORA[0].surveyQuestion,
+    surveyQuestion: "",
     executionMode: "antigravity-sandbox",
     minWordLength: 3,
     minFrequency: 1,
@@ -154,58 +148,62 @@ export default function App() {
     maxFontSize: 44,
   });
 
-  // Active text for instant pre-counting (comes from the attached CSV rows when a CSV is uploaded, or from the manual textarea)
-  const effectiveTextForPreCount = useMemo(
+  // Active text for raw factual stats (from uploaded CSV rows or manual paste)
+  const effectiveTextForAnalysis = useMemo(
     () =>
       uploadedCsv ? uploadedCsv.extractedResponsesText : corpusText,
     [uploadedCsv, corpusText]
   );
 
-  // Fast deterministic pre-count & connector removal + fluid preliminary report
-  const localAnalysis = useMemo(
-    () => analyzePortugueseCorpus(effectiveTextForPreCount, analysisConfig),
-    [effectiveTextForPreCount, analysisConfig]
+  // Strictly factual counters (words, connectors removed, respondent rows) — zero fake themes or reports
+  const corpusStats = useMemo(
+    () =>
+      computeCorpusStats(
+        effectiveTextForAnalysis,
+        analysisConfig.customStopwords,
+        analysisConfig.minWordLength
+      ),
+    [
+      effectiveTextForAnalysis,
+      analysisConfig.customStopwords,
+      analysisConfig.minWordLength,
+    ]
   );
 
   const [aiAnalysisState, setAiAnalysisState] =
     useState<AiAnalysisState | null>(null);
-  const [localManualClusters, setLocalManualClusters] = useState<
-    WordCluster[] | null
-  >(null);
   const [liveTraces, setLiveTraces] = useState<InteractionStepTrace[]>([]);
 
   const activeClusters = useMemo(
-    () =>
-      aiAnalysisState?.clusters ??
-      localManualClusters ??
-      localAnalysis.clusters,
-    [aiAnalysisState, localManualClusters, localAnalysis.clusters]
+    () => aiAnalysisState?.clusters ?? [],
+    [aiAnalysisState]
   );
 
-  const analyticalReport =
-    aiAnalysisState?.analyticalReport ?? localAnalysis.analyticalReport;
+  const analyticalReport = aiAnalysisState?.analyticalReport ?? "";
 
   const executiveSummary =
     aiAnalysisState?.executiveSummary ??
     (uploadedCsv
-      ? `Arquivo CSV "${uploadedCsv.fileName}" (${uploadedCsv.rowCount} respostas) pronto para análise direta no Sandbox. Clique em "Analisar CSV" para executar.`
-      : localAnalysis.executiveSummary);
+      ? `Arquivo CSV "${uploadedCsv.fileName}" (${uploadedCsv.rowCount.toLocaleString("pt-BR")} respostas) carregado com a pergunta do cabeçalho. Clique em "Analisar CSV com Agentes" para que os 2 agentes Antigravity e o classificador analisem o conteúdo.`
+      : corpusText.trim()
+        ? `${corpusStats.totalRespondents.toLocaleString("pt-BR")} respostas prontas (${corpusStats.totalWordsRaw.toLocaleString("pt-BR")} palavras). Clique em "Executar Agentes Antigravity" para analisar e classificar os conceitos em tempo real.`
+        : "Envie um arquivo .CSV (1ª linha = pergunta geradora, demais linhas = respostas) ou cole respostas ao lado para que os agentes Antigravity analisem e classifiquem os temas ao vivo.");
 
   const step1Reflection = aiAnalysisState?.step1Reflection ?? null;
-  const sourceMode = aiAnalysisState?.sourceMode ?? "local-preview";
+  const sourceMode = aiAnalysisState?.sourceMode ?? "antigravity-sandbox";
   const displayTotalWordsRaw =
-    aiAnalysisState?.totalWordsRaw ?? localAnalysis.totalWordsRaw;
+    aiAnalysisState?.totalWordsRaw ?? corpusStats.totalWordsRaw;
   const displayTotalConnectorsRemoved =
     aiAnalysisState?.totalConnectorsRemoved ??
-    localAnalysis.totalConnectorsRemoved;
+    corpusStats.totalConnectorsRemoved;
   const displayTotalRespondents =
-    aiAnalysisState?.totalRespondents ?? localAnalysis.totalRespondents;
+    aiAnalysisState?.totalRespondents ?? corpusStats.totalRespondents;
   const displaySourceLabel =
     aiAnalysisState?.sourceLabel ??
-    (uploadedCsv ? uploadedCsv.fileName : "Pesquisa Intercept Brasil");
+    (uploadedCsv ? uploadedCsv.fileName : "Pesquisa Aberta");
 
   const [selectedClusterId, setSelectedClusterId] = useState<string | null>(
-    localAnalysis.clusters[0]?.id || null
+    null
   );
   const [isLoadingAi, setIsLoadingAi] = useState<boolean>(false);
   const [isDeepDivingCluster, setIsDeepDivingCluster] =
@@ -219,39 +217,30 @@ export default function App() {
   const handleChangeCorpusText = (newText: string) => {
     setCorpusText(newText);
     setAiAnalysisState(null);
-    setLocalManualClusters(null);
+    setSelectedClusterId(null);
     setAiError(null);
   };
 
   const handleChangeUploadedCsv = (csv: UploadedCsvFile | null) => {
     setUploadedCsv(csv);
     setAiAnalysisState(null);
-    setLocalManualClusters(null);
+    setSelectedClusterId(null);
     setAiError(null);
   };
 
   const handleChangeConfig = (nextConfig: AnalysisConfig) => {
     setAnalysisConfig(nextConfig);
-    if (!aiAnalysisState) {
-      setLocalManualClusters(null);
-    }
   };
 
   const handleMergeClusters = (targetId: string, sourceId: string) => {
-    if (aiAnalysisState) {
-      setAiAnalysisState((prev) =>
-        prev
-          ? {
-              ...prev,
-              clusters: mergeTwoClusters(prev.clusters, targetId, sourceId),
-            }
-          : prev
-      );
-    } else {
-      setLocalManualClusters((prev) =>
-        mergeTwoClusters(prev ?? localAnalysis.clusters, targetId, sourceId)
-      );
-    }
+    setAiAnalysisState((prev) =>
+      prev
+        ? {
+            ...prev,
+            clusters: mergeTwoClusters(prev.clusters, targetId, sourceId),
+          }
+        : prev
+    );
   };
 
   const handleRemoveAsConnector = (cluster: WordCluster) => {
@@ -275,30 +264,20 @@ export default function App() {
         const next = aiAnalysisState.clusters.find((c) => c.id !== cluster.id);
         setSelectedClusterId(next?.id || null);
       }
-    } else {
-      setLocalManualClusters(null);
     }
   };
 
   const handleRenameCanonical = (clusterId: string, newName: string) => {
-    if (aiAnalysisState) {
-      setAiAnalysisState((prev) =>
-        prev
-          ? {
-              ...prev,
-              clusters: prev.clusters.map((c) =>
-                c.id === clusterId ? { ...c, canonical: newName } : c
-              ),
-            }
-          : prev
-      );
-    } else {
-      setLocalManualClusters((prev) =>
-        (prev ?? localAnalysis.clusters).map((c) =>
-          c.id === clusterId ? { ...c, canonical: newName } : c
-        )
-      );
-    }
+    setAiAnalysisState((prev) =>
+      prev
+        ? {
+            ...prev,
+            clusters: prev.clusters.map((c) =>
+              c.id === clusterId ? { ...c, canonical: newName } : c
+            ),
+          }
+        : prev
+    );
   };
 
   const handleDeepDiveCluster = async (
@@ -308,18 +287,15 @@ export default function App() {
     setIsDeepDivingCluster(true);
     setAiError(null);
     try {
-      const sentences = effectiveTextForPreCount
+      const sentences = effectiveTextForAnalysis
         .split(/(?<=[.!?;\n])\s+/)
         .map((s) => s.trim())
         .filter((s) => s.length > 15);
       const variantWords = cluster.synonyms.map((s) => s.word.toLowerCase());
-      const matchingResponses = sentences.filter((s) => {
-        const lower = s.toLowerCase();
-        return (
-          lower.includes(cluster.canonical.toLowerCase()) ||
-          variantWords.some((w) => lower.includes(w))
-        );
-      });
+      const targetWords = [cluster.canonical, ...variantWords];
+      const matchingResponses = sentences.filter((s) =>
+        sentenceMatchesWords(s, targetWords)
+      );
 
       const response = await fetch("/api/inspect-cluster-nuances", {
         method: "POST",
@@ -335,11 +311,12 @@ export default function App() {
           matchingResponses:
             matchingResponses.length > 0
               ? matchingResponses
-              : sentences.slice(0, 12),
+              : cluster.contexts,
           surveyQuestion: analysisConfig.surveyQuestion,
           systemPrompt: analysisConfig.systemPrompt,
           customFocusQuestion,
           previousInteractionId: aiAnalysisState?.baseInteractionId || undefined,
+          sourceMode: aiAnalysisState?.sourceMode,
         }),
       });
 
@@ -350,40 +327,35 @@ export default function App() {
         );
       }
 
-      const applyClusterUpdate = (list: WordCluster[]): WordCluster[] =>
-        list.map((c) => {
-          if (c.id !== cluster.id) return c;
-          const updatedExplanation =
-            data.deepDiveSummary || c.strategicExplanation;
-          return {
-            ...c,
-            strategicExplanation: updatedExplanation,
-            rationale: updatedExplanation,
-            nuances:
-              Array.isArray(data.nuances) && data.nuances.length > 0
-                ? data.nuances
-                : c.nuances,
-            subthemes:
-              Array.isArray(data.subthemes) && data.subthemes.length > 0
-                ? data.subthemes
-                : c.subthemes,
-            associatedThemes:
-              Array.isArray(data.associatedThemes) &&
-              data.associatedThemes.length > 0
-                ? data.associatedThemes
-                : c.associatedThemes,
-          };
-        });
-
-      if (aiAnalysisState) {
-        setAiAnalysisState((prev) =>
-          prev ? { ...prev, clusters: applyClusterUpdate(prev.clusters) } : prev
-        );
-      } else {
-        setLocalManualClusters((prev) =>
-          applyClusterUpdate(prev ?? localAnalysis.clusters)
-        );
-      }
+      setAiAnalysisState((prev) => {
+        if (!prev) return prev;
+        return {
+          ...prev,
+          clusters: prev.clusters.map((c) => {
+            if (c.id !== cluster.id) return c;
+            const updatedExplanation =
+              data.deepDiveSummary || c.strategicExplanation;
+            return {
+              ...c,
+              strategicExplanation: updatedExplanation,
+              rationale: updatedExplanation,
+              nuances:
+                Array.isArray(data.nuances) && data.nuances.length > 0
+                  ? data.nuances
+                  : c.nuances,
+              subthemes:
+                Array.isArray(data.subthemes) && data.subthemes.length > 0
+                  ? data.subthemes
+                  : c.subthemes,
+              associatedThemes:
+                Array.isArray(data.associatedThemes) &&
+                data.associatedThemes.length > 0
+                  ? data.associatedThemes
+                  : c.associatedThemes,
+            };
+          }),
+        };
+      });
     } catch (err: unknown) {
       const msg =
         err instanceof Error
@@ -396,8 +368,7 @@ export default function App() {
   };
 
   const handleRunDeepAiAnalysis = async () => {
-    if (!effectiveTextForPreCount.trim() || localAnalysis.clusters.length === 0)
-      return;
+    if (!effectiveTextForAnalysis.trim()) return;
     setIsLoadingAi(true);
     setAiError(null);
     setLiveTraces([]);
@@ -413,14 +384,9 @@ export default function App() {
           ...(authToken ? { Authorization: `Bearer ${authToken}` } : {}),
         },
         body: JSON.stringify({
-          rawCorpusText: effectiveTextForPreCount,
+          rawCorpusText: effectiveTextForAnalysis,
           rawCsvContent: uploadedCsv?.rawCsvContent || undefined,
           csvFileName: uploadedCsv?.fileName || undefined,
-          preAggregatedClusters: localAnalysis.clusters.map((c) => ({
-            canonical: c.canonical,
-            totalCount: c.totalCount,
-            synonyms: c.synonyms,
-          })),
           systemPrompt: analysisConfig.systemPrompt,
           surveyQuestion: analysisConfig.surveyQuestion,
           executionMode: analysisConfig.executionMode,
@@ -443,6 +409,7 @@ export default function App() {
         executiveSummary?: string;
         analyticalReport?: string;
         step1Reflection?: string;
+        sessionInteractionId?: string;
         quantInteractionId?: string;
         lastInteractionId?: string;
         totalRespondents?: number;
@@ -457,6 +424,7 @@ export default function App() {
           category: string;
           rationale?: string;
           strategicExplanation?: string;
+          contexts?: string[];
           nuances?: string[];
           subthemes?: ClusterSubtheme[];
           associatedThemes?: string[];
@@ -467,7 +435,7 @@ export default function App() {
           throw new Error(data.error);
         }
         if (Array.isArray(data.clusters) && data.clusters.length > 0) {
-          const sentences = effectiveTextForPreCount
+          const sentences = effectiveTextForAnalysis
             .split(/(?<=[.!?;\n])\s+/)
             .map((s) => s.trim())
             .filter((s) => s.length > 15);
@@ -476,31 +444,34 @@ export default function App() {
             typeof data.totalRespondents === "number" &&
             data.totalRespondents > 0
               ? data.totalRespondents
-              : localAnalysis.totalRespondents;
+              : corpusStats.totalRespondents;
 
           const mappedClusters: WordCluster[] = data.clusters.map(
             (item, idx: number) => {
-              const topWords = (item.synonyms || [])
-                .slice(0, 4)
-                .map((s) => s.word.toLowerCase());
-              const matchingSentences = sentences.filter((s) =>
-                topWords.some((w) => s.toLowerCase().includes(w))
-              );
-              const contexts = matchingSentences
-                .slice(0, 3)
-                .map((s) => (s.length > 210 ? s.slice(0, 207) + "..." : s));
+              const aiContexts = Array.isArray(item.contexts)
+                ? item.contexts
+                    .map((q) => String(q || "").trim())
+                    .filter(Boolean)
+                    .slice(0, 3)
+                : [];
 
-              const fallbackExtracted = extractContextualNuancesForCluster(
-                item.canonical,
-                item.category || "Temas Estratégicos",
-                matchingSentences,
-                sentences
-              );
+              let contexts = aiContexts;
+              if (contexts.length === 0) {
+                const topWords = (item.synonyms || [])
+                  .slice(0, 6)
+                  .map((s) => s.word.toLowerCase());
+                contexts = sentences
+                  .filter((s) =>
+                    sentenceMatchesWords(s, [item.canonical, ...topWords])
+                  )
+                  .slice(0, 3)
+                  .map((s) => (s.length > 210 ? s.slice(0, 207) + "..." : s));
+              }
 
               const fluidText =
                 item.strategicExplanation ||
                 item.rationale ||
-                fallbackExtracted.strategicExplanation;
+                "Conceito classificado pelos agentes a partir das respostas analisadas.";
 
               const respondentCount =
                 typeof item.respondentCount === "number" &&
@@ -525,62 +496,49 @@ export default function App() {
                 ...(respondentCount !== undefined ? { respondentCount } : {}),
                 ...(respondentPct !== undefined ? { respondentPct } : {}),
                 strategicScore: item.strategicScore || 90,
-                category: item.category || "Temas Estratégicos",
+                category: item.category || "Eixo Emergente",
                 rationale: fluidText,
                 strategicExplanation: fluidText,
                 synonyms: item.synonyms || [
                   { word: item.canonical.toLowerCase(), count: item.totalCount },
                 ],
                 contexts,
-                nuances:
-                  Array.isArray(item.nuances) && item.nuances.length > 0
-                    ? item.nuances
-                    : fallbackExtracted.nuances,
-                subthemes:
-                  Array.isArray(item.subthemes) && item.subthemes.length > 0
-                    ? item.subthemes
-                    : fallbackExtracted.subthemes,
-                associatedThemes:
-                  Array.isArray(item.associatedThemes) &&
-                  item.associatedThemes.length > 0
-                    ? item.associatedThemes
-                    : fallbackExtracted.associatedThemes,
+                nuances: Array.isArray(item.nuances) ? item.nuances : [],
+                subthemes: Array.isArray(item.subthemes) ? item.subthemes : [],
+                associatedThemes: Array.isArray(item.associatedThemes)
+                  ? item.associatedThemes
+                  : [],
               };
             }
           );
 
           mappedClusters.sort((a, b) => b.totalCount - a.totalCount);
 
-          const fallbackFindings = buildGeneralStrategicFindings(mappedClusters);
-          const finalReport =
-            data.analyticalReport ||
-            data.step1Reflection ||
-            buildFluidAnalyticalReport(
-              mappedClusters,
-              fallbackFindings,
-              analysisConfig.surveyQuestion
-            );
-          const finalSummary =
-            data.executiveSummary || localAnalysis.executiveSummary;
-
           setAiAnalysisState({
             clusters: mappedClusters,
-            analyticalReport: finalReport,
-            executiveSummary: finalSummary,
+            analyticalReport:
+              data.analyticalReport ||
+              data.step1Reflection ||
+              "Relatório qualitativo concluído.",
+            executiveSummary:
+              data.executiveSummary ||
+              "Análise qualitativa e classificação concluídas.",
             step1Reflection: data.step1Reflection || null,
             interactionTraces: [...collectedTraces],
             baseInteractionId:
-              data.quantInteractionId || data.lastInteractionId || null,
-            sourceMode: data.sourceMode || "interactions-2step",
-            totalWordsRaw: localAnalysis.totalWordsRaw,
-            totalConnectorsRemoved: localAnalysis.totalConnectorsRemoved,
+              data.sessionInteractionId ||
+              data.lastInteractionId ||
+              data.quantInteractionId ||
+              null,
+            sourceMode: data.sourceMode || "antigravity-sandbox",
+            totalWordsRaw: corpusStats.totalWordsRaw,
+            totalConnectorsRemoved: corpusStats.totalConnectorsRemoved,
             totalRespondents: totalResp,
             sourceLabel: uploadedCsv
               ? uploadedCsv.fileName
-              : "Pesquisa Intercept Brasil",
+              : "Pesquisa Aberta",
             truncatedForQualitative: Boolean(data.truncatedForQualitative),
           });
-          setLocalManualClusters(null);
           setSelectedClusterId(mappedClusters[0]?.id || null);
           receivedFinalResult = true;
         }
@@ -604,7 +562,7 @@ export default function App() {
             setLiveTraces((prev) => [...prev, event.trace]);
           } else if (event.type === "error") {
             throw new Error(
-              event.error || "Erro durante o processamento na Interactions API."
+              event.error || "Erro durante o processamento nos agentes."
             );
           } else if (event.type === "result" && event.data) {
             applyFinalData(event.data);
@@ -625,7 +583,7 @@ export default function App() {
       const msg =
         err instanceof Error
           ? err.message
-          : "Erro de comunicação com o servidor da Interactions API.";
+          : "Erro de comunicação com o servidor dos agentes.";
       setAiError(msg);
     } finally {
       setIsLoadingAi(false);
@@ -672,7 +630,7 @@ export default function App() {
             LéxicoNuvem
           </span>
           <span className="hidden md:inline text-xs text-slate-400">
-            · Inteligência em Questões Abertas (Intercept Brasil)
+            · Inteligência em Questões Abertas (Agentes Antigravity)
           </span>
         </div>
 
@@ -704,14 +662,14 @@ export default function App() {
           <button
             type="button"
             onClick={handleRunDeepAiAnalysis}
-            disabled={isLoadingAi || !effectiveTextForPreCount.trim()}
+            disabled={isLoadingAi || !effectiveTextForAnalysis.trim()}
             className="px-4 py-2 text-xs font-semibold text-white bg-indigo-600 rounded-lg hover:bg-indigo-700 disabled:opacity-50 transition-colors whitespace-nowrap shrink-0"
           >
             {isLoadingAi
-              ? "Executando Reflexão e Relatório..."
+              ? "Executando Agentes..."
               : uploadedCsv
                 ? `Analisar CSV (${uploadedCsv.fileName})`
-                : "Executar Análise Completa"}
+                : "Executar Análise com Agentes"}
           </button>
 
           <button
@@ -761,7 +719,6 @@ export default function App() {
                 totalRespondents: saved.totalRespondents,
                 sourceLabel: saved.sourceLabel || saved.title,
               });
-              setLocalManualClusters(null);
               setSelectedClusterId(saved.clusters[0]?.id || null);
             }}
           />
@@ -783,14 +740,16 @@ export default function App() {
         <div className="border-b border-slate-200 pb-5 flex flex-col lg:flex-row lg:items-end justify-between gap-6">
           <div className="max-w-2xl">
             <div className="flex flex-wrap items-center gap-2 text-xs text-slate-500 mb-1.5">
-              <span>Pesquisa de Leitores Intercept Brasil</span>
+              <span>Análise de Questões Abertas</span>
               <span aria-hidden="true">·</span>
               <span>
                 {aiAnalysisState
                   ? `Fonte: ${displaySourceLabel}`
                   : uploadedCsv
                     ? `Fonte: Arquivo CSV (${uploadedCsv.fileName})`
-                    : "Fonte: Respostas de Demonstração / Colagem"}
+                    : corpusText.trim()
+                      ? "Fonte: Texto Colado / Amostra"
+                      : "Nenhuma fonte carregada"}
               </span>
               {typeof displayTotalRespondents === "number" &&
                 displayTotalRespondents > 0 && (
@@ -806,28 +765,14 @@ export default function App() {
                 )}
               <span aria-hidden="true">·</span>
               <span>
-                {sourceMode === "interactions-2step"
-                  ? "Concluído: 2 Agentes (Python Code Execution + High Thinking)"
-                  : sourceMode === "antigravity-sandbox"
-                    ? "Concluído: 2 Agentes (Sandbox Python + High Thinking)"
-                    : "Pré-contagem Instantânea"}
+                {aiAnalysisState
+                  ? aiAnalysisState.sourceMode === "antigravity-sandbox"
+                    ? "Concluído: Sessão Antigravity (2 Agentes + Classificador)"
+                    : "Concluído: 2 Agentes + Classificador"
+                  : isLoadingAi
+                    ? "Executando agentes ao vivo..."
+                    : "Aguardando execução dos Agentes"}
               </span>
-              {aiAnalysisState && (
-                <>
-                  <span aria-hidden="true">·</span>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setAiAnalysisState(null);
-                      setLocalManualClusters(null);
-                    }}
-                    className="inline-flex items-center gap-1 text-indigo-600 hover:underline font-medium"
-                  >
-                    <RotateCcw className="w-3 h-3" />
-                    Voltar à pré-contagem local
-                  </button>
-                </>
-              )}
             </div>
             <h1
               className="text-2xl sm:text-3xl font-bold text-slate-900 tracking-tight"
@@ -869,7 +814,7 @@ export default function App() {
           </div>
         </div>
 
-        {/* Warning Banner if qualitative corpus exceeded 500k char limit */}
+        {/* Warning Banner if qualitative corpus exceeded 500k char limit in direct mode */}
         {aiAnalysisState?.truncatedForQualitative && (
           <div
             role="status"
@@ -878,9 +823,8 @@ export default function App() {
             <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0" />
             <span>
               <strong>Aviso de Volume:</strong> O corpus ultrapassou 500.000
-              caracteres; o Agente Qualitativo recebeu os primeiros 500.000
-              caracteres para manter a janela de contexto, enquanto o Sandbox
-              Python processou o arquivo CSV completo.
+              caracteres no modo direto; utilize o modo Sessão Antigravity para
+              processar o arquivo completo no sandbox.
             </span>
           </div>
         )}
@@ -894,16 +838,28 @@ export default function App() {
             <div className="flex items-center gap-2.5">
               <AlertCircle className="w-4 h-4 text-red-600 shrink-0" />
               <span>
-                <strong>Aviso na Interactions API:</strong> {aiError} (Mantendo pré-contagem sem conectores ativa).
+                <strong>Aviso na análise com agentes:</strong> {aiError}
               </span>
             </div>
-            <button
-              type="button"
-              onClick={() => setAiError(null)}
-              className="font-semibold text-red-700 hover:underline shrink-0"
-            >
-              Fechar
-            </button>
+            <div className="flex items-center gap-3 shrink-0">
+              {currentUser.role === "admin" &&
+                /GEMINI_API_KEY/i.test(aiError) && (
+                  <button
+                    type="button"
+                    onClick={() => setIsAdminModalOpen(true)}
+                    className="px-2.5 py-1 font-semibold text-white bg-indigo-600 hover:bg-indigo-700 rounded-md transition-colors"
+                  >
+                    Configurar API Gemini
+                  </button>
+                )}
+              <button
+                type="button"
+                onClick={() => setAiError(null)}
+                className="font-semibold text-red-700 hover:underline"
+              >
+                Fechar
+              </button>
+            </div>
           </div>
         )}
 
@@ -920,8 +876,8 @@ export default function App() {
               onChangeConfig={handleChangeConfig}
               onRunDeepAiAnalysis={handleRunDeepAiAnalysis}
               isLoadingAi={isLoadingAi}
-              removedConnectorsTop={localAnalysis.removedConnectorsTop}
-              totalConnectorsRemoved={localAnalysis.totalConnectorsRemoved}
+              removedConnectorsTop={corpusStats.removedConnectorsTop}
+              totalConnectorsRemoved={corpusStats.totalConnectorsRemoved}
             />
           </div>
 
@@ -939,24 +895,36 @@ export default function App() {
               onSelectCluster={setSelectedClusterId}
               isLoadingAi={isLoadingAi}
               liveTraces={interactionTraces}
-            />
-
-            <SynonymClusterInspector
-              clusters={activeClusters}
-              selectedClusterId={selectedClusterId}
-              onSelectCluster={setSelectedClusterId}
-              onMergeClusters={handleMergeClusters}
-              onRemoveAsConnector={handleRemoveAsConnector}
-              onRenameCanonical={handleRenameCanonical}
-              onDeepDiveCluster={handleDeepDiveCluster}
-              isDeepDivingCluster={isDeepDivingCluster}
-              analyticalReport={analyticalReport}
-              step1Reflection={step1Reflection}
-              interactionTraces={interactionTraces}
-              onOpenSaveAndExportModal={() =>
-                setIsSavedAnalysesModalOpen(true)
+              onRunAnalysis={handleRunDeepAiAnalysis}
+              hasInputData={Boolean(effectiveTextForAnalysis.trim())}
+              inputSummary={
+                uploadedCsv
+                  ? `Pergunta detectada no CSV: "${uploadedCsv.detectedQuestion || analysisConfig.surveyQuestion}". ${uploadedCsv.rowCount.toLocaleString("pt-BR")} respostas prontas para os 2 agentes Antigravity + Classificador.`
+                  : corpusText.trim()
+                    ? `${corpusStats.totalRespondents.toLocaleString("pt-BR")} respostas prontas para os 2 agentes Antigravity + Classificador.`
+                    : undefined
               }
             />
+
+            {aiAnalysisState && (
+              <SynonymClusterInspector
+                clusters={activeClusters}
+                selectedClusterId={selectedClusterId}
+                onSelectCluster={setSelectedClusterId}
+                onMergeClusters={handleMergeClusters}
+                onRemoveAsConnector={handleRemoveAsConnector}
+                onRenameCanonical={handleRenameCanonical}
+                onDeepDiveCluster={handleDeepDiveCluster}
+                isDeepDivingCluster={isDeepDivingCluster}
+                analyticalReport={analyticalReport}
+                step1Reflection={step1Reflection}
+                interactionTraces={interactionTraces}
+                sourceMode={sourceMode}
+                onOpenSaveAndExportModal={() =>
+                  setIsSavedAnalysesModalOpen(true)
+                }
+              />
+            )}
           </div>
         </div>
       </main>
@@ -965,14 +933,14 @@ export default function App() {
       <footer className="border-t border-slate-200 bg-white px-6 py-4 mt-10">
         <div className="max-w-[1440px] mx-auto flex flex-wrap items-center justify-between gap-4 text-xs text-slate-500">
           <div>
-            LéxicoNuvem — Inteligência Qualitativa para Questões Abertas (Intercept Brasil)
+            LéxicoNuvem — Inteligência Qualitativa para Questões Abertas
           </div>
           <div className="flex items-center gap-3">
             <span>Exportação SVG, PNG, CSV e Markdown</span>
             <span aria-hidden="true">·</span>
             <span className="inline-flex items-center gap-1 text-slate-700 font-medium">
               <BrainCircuit className="w-3.5 h-3.5 text-indigo-600" />
-              2 Agentes em Paralelo · Interactions API & Sandbox Python
+              Sessão Antigravity · 2 Agentes + Classificador
             </span>
           </div>
         </div>

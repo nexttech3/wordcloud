@@ -28,6 +28,7 @@ interface SynonymClusterInspectorProps {
   analyticalReport: string;
   step1Reflection: string | null;
   interactionTraces: InteractionStepTrace[];
+  sourceMode?: "local-preview" | "interactions-2step" | "antigravity-sandbox";
   onOpenSaveAndExportModal?: () => void;
 }
 
@@ -45,6 +46,7 @@ export const SynonymClusterInspector: React.FC<
   analyticalReport,
   step1Reflection,
   interactionTraces,
+  sourceMode = "local-preview",
   onOpenSaveAndExportModal,
 }) => {
   const [mergeTargetId, setMergeTargetId] = useState<string>("");
@@ -111,8 +113,19 @@ export const SynonymClusterInspector: React.FC<
         >
           <div className="flex flex-wrap items-start justify-between gap-4 border-b border-slate-100 pb-4">
             <div>
-              <div className="text-xs font-medium text-indigo-600">
-                Termo Selecionado na Nuvem · {selectedCluster.category}
+              <div className="flex flex-wrap items-center gap-2 text-xs font-medium text-indigo-600">
+                <span>
+                  Termo Selecionado na Nuvem · {selectedCluster.category}
+                </span>
+                {sourceMode === "antigravity-sandbox" ? (
+                  <span className="px-2 py-0.5 rounded bg-emerald-50 border border-emerald-200 text-emerald-800 text-[11px] font-medium">
+                    Sessão Antigravity
+                  </span>
+                ) : (
+                  <span className="px-2 py-0.5 rounded bg-indigo-50 border border-indigo-200 text-indigo-800 text-[11px] font-medium">
+                    Análise IA
+                  </span>
+                )}
               </div>
 
               {isEditingName ? (
@@ -148,7 +161,7 @@ export const SynonymClusterInspector: React.FC<
               )}
             </div>
 
-            <div className="flex items-center gap-4">
+            <div className="flex flex-wrap items-center gap-3">
               <div className="text-right font-mono-tabular">
                 <div>
                   <span className="text-xl font-bold text-indigo-700">
@@ -172,6 +185,15 @@ export const SynonymClusterInspector: React.FC<
                   </div>
                 )}
               </div>
+              <button
+                type="button"
+                onClick={() => onDeepDiveCluster(selectedCluster)}
+                disabled={isDeepDivingCluster}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-white bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 rounded-lg transition-colors whitespace-nowrap"
+              >
+                <Sparkles className="w-3.5 h-3.5" />
+                {isDeepDivingCluster ? "Analisando..." : "Aprofundar com IA"}
+              </button>
               <button
                 type="button"
                 onClick={() => setShowTermControls((prev) => !prev)}

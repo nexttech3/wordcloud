@@ -12,13 +12,6 @@ service cloud.firestore {
     //   - grantedBy: string (required, immutable, matches request.auth.uid)
     //   - createdAt: timestamp (required, immutable, == request.time)
     //
-    // Collection: /teamMembers/{memberUid}
-    // Document ID: valid ID (1..128 chars, [a-zA-Z0-9_-]) matching target member UID
-    // Fields:
-    //   - uid: string (required, immutable, matches document ID)
-    //   - grantedBy: string (required, immutable, matches request.auth.uid)
-    //   - createdAt: timestamp (required, immutable, == request.time)
-    //
     // Collection: /savedAnalyses/{analysisId}
     // Document ID: valid ID (1..128 chars, [a-zA-Z0-9_-])
     // Fields:
@@ -68,30 +61,13 @@ service cloud.firestore {
       );
     }
 
-    function isTeamMember() {
-      return isSignedIn() && (
-        (request.auth.token.email is string &&
-          request.auth.token.email.matches('^[^@]+@tibinvestiga\\.com\\.br$')) ||
-        exists(/databases/$(database)/documents/admins/$(request.auth.uid)) ||
-        exists(/databases/$(database)/documents/teamMembers/$(request.auth.uid))
-      );
-    }
-
-    function isValidRoleGrant(data) {
+    function isValidAdminRole(data) {
       return data.keys().hasAll(['uid', 'grantedBy', 'createdAt']) &&
         data.keys().hasOnly(['uid', 'grantedBy', 'createdAt']) &&
         isValidId(data.uid) &&
         isValidId(data.grantedBy) &&
         data.grantedBy == request.auth.uid &&
         data.createdAt is timestamp;
-    }
-
-    function isValidAdminRole(data) {
-      return isValidRoleGrant(data);
-    }
-
-    function isValidTeamMember(data) {
-      return isValidRoleGrant(data);
     }
 
     function isValidSavedAnalysis(data) {
@@ -152,35 +128,26 @@ service cloud.firestore {
       allow delete: if isAdmin() && isValidId(adminUid);
     }
 
-    // Collection: /teamMembers/{memberUid}
-    match /teamMembers/{memberUid} {
-      allow get: if isSignedIn() && isValidId(memberUid) && (request.auth.uid == memberUid || isAdmin());
-      allow list: if isAdmin() && resource.data.uid is string;
-      allow create: if isAdmin() && isValidId(memberUid) && isValidTeamMember(incoming()) && incoming().uid == memberUid && incoming().createdAt == request.time;
-      allow update: if false;
-      allow delete: if isAdmin() && isValidId(memberUid);
-    }
-
     // Collection: /savedAnalyses/{analysisId}
     match /savedAnalyses/{analysisId} {
-      allow get: if isTeamMember() && isValidId(analysisId) && (
+      allow get: if isSignedIn() && isValidId(analysisId) && (
         existing().visibility == 'team' ||
         existing().authorId == request.auth.uid ||
         isAdmin()
       );
 
-      allow list: if isTeamMember() && (
+      allow list: if isSignedIn() && (
         resource.data.visibility == 'team' ||
         resource.data.authorId == request.auth.uid
       );
 
-      allow create: if isTeamMember() &&
+      allow create: if isSignedIn() &&
         isValidId(analysisId) &&
         isValidSavedAnalysis(incoming()) &&
         incoming().createdAt == request.time &&
         incoming().updatedAt == request.time;
 
-      allow update: if isTeamMember() &&
+      allow update: if isSignedIn() &&
         isValidId(analysisId) &&
         isValidSavedAnalysis(incoming()) &&
         incoming().authorId == existing().authorId &&
@@ -201,7 +168,7 @@ service cloud.firestore {
           )
         );
 
-      allow delete: if isTeamMember() && isValidId(analysisId) && (
+      allow delete: if isSignedIn() && isValidId(analysisId) && (
         existing().authorId == request.auth.uid ||
         isAdmin()
       );

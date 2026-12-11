@@ -8,7 +8,7 @@ import {
   PlacedWord,
 } from "../utils/cloudLayout";
 import { InteractionStepTrace, WordCluster } from "../utils/portugueseNlp";
-import { Download, Maximize2, ZoomIn, ZoomOut } from "lucide-react";
+import { Download, Maximize2, Sparkles, ZoomIn, ZoomOut } from "lucide-react";
 
 interface WordCloudCanvasProps {
   clusters: WordCluster[];
@@ -17,6 +17,9 @@ interface WordCloudCanvasProps {
   onSelectCluster: (id: string) => void;
   isLoadingAi: boolean;
   liveTraces: InteractionStepTrace[];
+  onRunAnalysis?: () => void;
+  hasInputData?: boolean;
+  inputSummary?: string;
 }
 
 export const WordCloudCanvas: React.FC<WordCloudCanvasProps> = ({
@@ -26,6 +29,9 @@ export const WordCloudCanvas: React.FC<WordCloudCanvasProps> = ({
   onSelectCluster,
   isLoadingAi,
   liveTraces,
+  onRunAnalysis,
+  hasInputData = false,
+  inputSummary,
 }) => {
   const svgRef = useRef<SVGSVGElement | null>(null);
   const [zoom, setZoom] = useState<number>(1);
@@ -276,21 +282,34 @@ export const WordCloudCanvas: React.FC<WordCloudCanvasProps> = ({
         )}
 
         {clusters.length === 0 ? (
-          <div className="flex flex-col items-center justify-center py-28 px-6 text-center">
+          <div className="flex flex-col items-center justify-center py-24 px-6 text-center space-y-3">
             <p
-              className={`text-base font-medium ${
-                palette.isDark ? "text-slate-200" : "text-slate-800"
+              className={`text-base font-semibold ${
+                palette.isDark ? "text-slate-100" : "text-slate-900"
               }`}
             >
-              Nenhum termo estratégico para renderizar na nuvem
+              {hasInputData
+                ? "Pronto para análise com Agentes Antigravity"
+                : "Envie um CSV ou cole respostas para iniciar"}
             </p>
             <p
-              className={`text-xs mt-1 max-w-md ${
-                palette.isDark ? "text-slate-400" : "text-slate-500"
+              className={`text-xs max-w-lg leading-relaxed ${
+                palette.isDark ? "text-slate-300" : "text-slate-600"
               }`}
             >
-              Insira as respostas dos leitores no painel à esquerda ou reduza o filtro de frequência mínima.
+              {inputSummary ||
+                "Nenhum tema ou categoria é fixado previamente: 2 agentes analisam 100% das respostas ao vivo usando o System Prompt e a pergunta do cabeçalho do CSV, e o classificador organiza os eixos emergentes na mesma sessão."}
             </p>
+            {hasInputData && onRunAnalysis && !isLoadingAi && (
+              <button
+                type="button"
+                onClick={onRunAnalysis}
+                className="mt-2 inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold text-white bg-indigo-600 hover:bg-indigo-700 rounded-lg transition-colors"
+              >
+                <Sparkles className="w-4 h-4" />
+                Iniciar Análise (2 Agentes + Classificador)
+              </button>
+            )}
           </div>
         ) : (
           <svg

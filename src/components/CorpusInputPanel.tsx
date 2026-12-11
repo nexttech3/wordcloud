@@ -222,10 +222,10 @@ export const CorpusInputPanel: React.FC<CorpusInputPanelProps> = ({
             className="w-full px-2.5 py-2 text-xs font-medium text-slate-800 bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-indigo-600"
           >
             <option value="antigravity-sandbox">
-              2 Agentes em Paralelo: Sandbox Python (CSV/JSON) + Reflexão High Thinking
+              Sessão Antigravity: 2 Agentes (Quantitativo + Qualitativo) → Classificador
             </option>
             <option value="interactions-2step">
-              2 Agentes em Paralelo: Code Execution (Python/JSON) + Reflexão High Thinking
+              Interactions API Direto: 2 Agentes → Classificador
             </option>
           </select>
         </div>
@@ -302,9 +302,9 @@ export const CorpusInputPanel: React.FC<CorpusInputPanelProps> = ({
               </div>
               <div className="text-[11px] text-emerald-900">
                 <strong>2ª Linha em diante ({uploadedCsv.rowCount.toLocaleString("pt-BR")} linhas):</strong>{" "}
-                Processadas como respostas dos leitores diretamente em{" "}
+                Processadas como respostas diretamente na sessão Antigravity em{" "}
                 <code className="font-mono-tabular text-emerald-800">
-                  /workspace/data/pesquisa_intercept.csv
+                  data/pesquisa.csv
                 </code>
                 .
               </div>
@@ -412,12 +412,12 @@ export const CorpusInputPanel: React.FC<CorpusInputPanelProps> = ({
             <BrainCircuit className="w-4 h-4" />
           )}
           {isLoadingAi
-            ? "Executando 2 Agentes em Paralelo..."
+            ? "Executando 2 Agentes + Classificador..."
             : uploadedCsv
-              ? `Analisar CSV com 2 Agentes (${uploadedCsv.fileName})`
+              ? `Analisar CSV com Agentes (${uploadedCsv.fileName})`
               : config.executionMode === "antigravity-sandbox"
-                ? "Executar 2 Agentes (Sandbox Python + High Thinking)"
-                : "Executar 2 Agentes (Code Execution + High Thinking)"}
+                ? "Executar Agentes Antigravity (2 Agentes + Classificador)"
+                : "Executar 2 Agentes + Classificador"}
         </button>
       </div>
 
@@ -432,55 +432,30 @@ export const CorpusInputPanel: React.FC<CorpusInputPanelProps> = ({
           </p>
         </div>
 
-        <div className="grid grid-cols-2 gap-3">
-          <div>
-            <label
-              htmlFor="max-clusters-input"
-              className="block text-xs font-medium text-slate-700 mb-1"
-            >
-              Máx. Conceitos na Nuvem
-            </label>
-            <input
-              id="max-clusters-input"
-              type="number"
-              min={10}
-              max={60}
-              value={config.maxClusters}
-              onChange={(e) =>
-                onChangeConfig({
-                  ...config,
-                  maxClusters: Math.max(
-                    10,
-                    Math.min(60, Number(e.target.value) || 26)
-                  ),
-                })
-              }
-              className="w-full px-2.5 py-1.5 text-xs font-mono-tabular bg-slate-50 border border-slate-200 rounded-lg"
-            />
-          </div>
-
-          <div>
-            <label
-              htmlFor="min-freq-input"
-              className="block text-xs font-medium text-slate-700 mb-1"
-            >
-              Frequência Mínima (Pré-contagem)
-            </label>
-            <input
-              id="min-freq-input"
-              type="number"
-              min={1}
-              max={20}
-              value={config.minFrequency}
-              onChange={(e) =>
-                onChangeConfig({
-                  ...config,
-                  minFrequency: Math.max(1, Number(e.target.value) || 1),
-                })
-              }
-              className="w-full px-2.5 py-1.5 text-xs font-mono-tabular bg-slate-50 border border-slate-200 rounded-lg"
-            />
-          </div>
+        <div>
+          <label
+            htmlFor="max-clusters-input"
+            className="block text-xs font-medium text-slate-700 mb-1"
+          >
+            Máx. Conceitos na Nuvem
+          </label>
+          <input
+            id="max-clusters-input"
+            type="number"
+            min={10}
+            max={60}
+            value={config.maxClusters}
+            onChange={(e) =>
+              onChangeConfig({
+                ...config,
+                maxClusters: Math.max(
+                  10,
+                  Math.min(60, Number(e.target.value) || 28)
+                ),
+              })
+            }
+            className="w-full px-2.5 py-1.5 text-xs font-mono-tabular bg-slate-50 border border-slate-200 rounded-lg"
+          />
         </div>
 
         {/* Custom Connectors / Stopwords Filter */}

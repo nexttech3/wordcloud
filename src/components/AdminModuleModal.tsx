@@ -2,10 +2,13 @@ import React, { useEffect, useState } from "react";
 import { AuthenticatedUser } from "./AuthGateScreen";
 import {
   CheckCircle2,
+  Eye,
+  EyeOff,
   KeyRound,
   Plus,
   Shield,
   ShieldCheck,
+  Sparkles,
   Trash2,
   Users,
   X,
@@ -23,6 +26,14 @@ interface SecurityStatusInfo {
   xRobotsTagNoIndex: boolean;
   metaRobotsNoIndex: boolean;
   hasEnvAdminConfigured: boolean;
+}
+
+interface GeminiConfigStatus {
+  configured: boolean;
+  source: "admin-ui" | "env" | "none";
+  maskedKey: string | null;
+  updatedAt: string | null;
+  envConfigured: boolean;
 }
 
 export const AdminModuleModal: React.FC<AdminModuleModalProps> = ({
@@ -51,22 +62,47 @@ export const AdminModuleModal: React.FC<AdminModuleModalProps> = ({
   >(null);
   const [updatedPassword, setUpdatedPassword] = useState("");
 
+  // Gemini API config state
+  const [geminiConfig, setGeminiConfig] = useState<GeminiConfigStatus | null>(
+    null
+  );
+  const [geminiKeyInput, setGeminiKeyInput] = useState("");
+  const [showGeminiKey, setShowGeminiKey] = useState(false);
+  const [isSavingGemini, setIsSavingGemini] = useState(false);
+  const [isTestingGemini, setIsTestingGemini] = useState(false);
+  const [geminiTestResult, setGeminiTestResult] = useState<{
+    ok: boolean;
+    message: string;
+  } | null>(null);
+
   const fetchAdminData = async () => {
     setIsLoading(true);
     setError(null);
     try {
-      const res = await fetch("/api/admin/users", {
-        credentials: "same-origin",
-        headers: authToken
-          ? { Authorization: `Bearer ${authToken}` }
-          : undefined,
-      });
-      const data = await res.json();
-      if (!res.ok || data.error) {
+      const headers = authToken
+        ? { Authorization: `Bearer ${authToken}` }
+        : undefined;
+      const [usersRes, geminiRes] = await Promise.all([
+        fetch("/api/admin/users", {
+          credentials: "same-origin",
+          headers,
+        }),
+        fetch("/api/admin/gemini-config", {
+          credentials: "same-origin",
+          headers,
+        }),
+      ]);
+      const data = await usersRes.json();
+      if (!usersRes.ok || data.error) {
         throw new Error(data.error || "Erro ao carregar dados de administração.");
       }
       setUsers(data.users || []);
       setSecurityStatus(data.securityStatus || null);
+
+      if (geminiRes.ok) {
+        const gData = (await geminiRes.json()) as GeminiConfigStatus;
+        setGeminiConfig(gData);
+      }
     } catch (err: unknown) {
       setError(
         err instanceof Error ? err.message : "Erro ao carregar painel admin."
@@ -78,11 +114,117 @@ export const AdminModuleModal: React.FC<AdminModuleModalProps> = ({
 
   useEffect(() => {
     if (isOpen) {
+      setGeminiTestResult(null);
       fetchAdminData();
     }
   }, [isOpen]);
 
   if (!isOpen) return null;
+
+  const handleSaveGeminiKey = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setError(null);
+    setSuccessMsg(null);
+    setGeminiTestResult(null);
+    setIsSavingGemini(true);
+    try {
+      const res = await fetch("/api/admin/gemini-config", {
+        method: "PUT",
+        credentials: "same-origin",
+        headers: {
+          "Content-Type": "application/json",
+          ...(authToken ? { Authorization: `Bearer ${authToken}` } : {}),
+        },
+        body: JSON.stringify({ apiKey: geminiKeyInput }),
+      });
+      const data = await res.json();
+      if (!res.ok || data.error) {
+        throw new Error(data.error || "Erro ao salvar chave Gemini.");
+      }
+      setGeminiConfig(data as GeminiConfigStatus);
+      setGeminiKeyInput("");
+      setShowGeminiKey(false);
+      setSuccessMsg(
+        `Chave da API Gemini salva no servidor (${data.maskedKey || "configurada"}).`
+      );
+    } catch (err: unknown) {
+      setError(
+        err instanceof Error ? err.message : "Erro ao salvar chave Gemini."
+      );
+    } finally {
+      setIsSavingGemini(false);
+    }
+  };
+
+  const handleTestGeminiKey = async () => {
+    setError(null);
+    setSuccessMsg(null);
+    setGeminiTestResult(null);
+    setIsTestingGemini(true);
+    try {
+      const res = await fetch("/api/admin/gemini-config/test", {
+        method: "POST",
+        credentials: "same-origin",
+        headers: {
+          "Content-Type": "application/json",
+          ...(authToken ? { Authorization: `Bearer ${authToken}` } : {}),
+        },
+        body: JSON.stringify({
+          apiKey: geminiKeyInput.trim() || undefined,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok || data.error) {
+        throw new Error(data.error || "Falha ao validar chave Gemini.");
+      }
+      setGeminiTestResult({
+        ok: true,
+        message: data.message || "Conexão com a API Gemini validada.",
+      });
+    } catch (err: unknown) {
+      setGeminiTestResult({
+        ok: false,
+        message:
+          err instanceof Error
+            ? err.message
+            : "Erro ao testar conexão com a API Gemini.",
+      });
+    } finally {
+      setIsTestingGemini(false);
+    }
+  };
+
+  const handleClearGeminiKey = async () => {
+    setError(null);
+    setSuccessMsg(null);
+    setGeminiTestResult(null);
+    setIsSavingGemini(true);
+    try {
+      const res = await fetch("/api/admin/gemini-config", {
+        method: "DELETE",
+        credentials: "same-origin",
+        headers: authToken
+          ? { Authorization: `Bearer ${authToken}` }
+          : undefined,
+      });
+      const data = await res.json();
+      if (!res.ok || data.error) {
+        throw new Error(data.error || "Erro ao remover chave Gemini.");
+      }
+      setGeminiConfig(data as GeminiConfigStatus);
+      setSuccessMsg(
+        data.envConfigured
+          ? "Chave do painel removida. Voltando a usar GEMINI_API_KEY do ambiente."
+          : "Chave da API Gemini removida do servidor."
+      );
+    } catch (err: unknown) {
+      setError(
+        err instanceof Error ? err.message : "Erro ao remover chave Gemini."
+      );
+    } finally {
+      setIsSavingGemini(false);
+    }
+  };
 
   const handleCreateUser = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -218,6 +360,117 @@ export const AdminModuleModal: React.FC<AdminModuleModalProps> = ({
             <span>{successMsg}</span>
           </div>
         )}
+
+        {/* Section 0: Gemini API Key Configuration */}
+        <form
+          onSubmit={handleSaveGeminiKey}
+          className="border border-indigo-200 bg-indigo-50/40 rounded-xl p-4 space-y-3"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h3 className="text-xs font-bold text-indigo-950 uppercase tracking-wider flex items-center gap-1.5">
+                <Sparkles className="w-4 h-4 text-indigo-600" />
+                Configuração da API Gemini (GEMINI_API_KEY)
+              </h3>
+              <p className="text-[11px] text-slate-600 mt-0.5">
+                A chave fica salva apenas no banco SQLite do servidor (nunca é exposta ao navegador).
+              </p>
+            </div>
+
+            {geminiConfig?.source === "admin-ui" ? (
+              <span className="inline-flex items-center gap-1 text-[11px] font-medium text-emerald-800 bg-emerald-50 border border-emerald-200 px-2.5 py-1 rounded-md font-mono-tabular">
+                <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600" />
+                Ativa via Painel Admin ({geminiConfig.maskedKey})
+              </span>
+            ) : geminiConfig?.source === "env" ? (
+              <span className="inline-flex items-center gap-1 text-[11px] font-medium text-indigo-800 bg-white border border-indigo-200 px-2.5 py-1 rounded-md font-mono-tabular">
+                <CheckCircle2 className="w-3.5 h-3.5 text-indigo-600" />
+                Ativa via Variável de Ambiente ({geminiConfig.maskedKey})
+              </span>
+            ) : (
+              <span className="inline-flex items-center gap-1 text-[11px] font-medium text-amber-900 bg-amber-50 border border-amber-200 px-2.5 py-1 rounded-md">
+                Não configurada
+              </span>
+            )}
+          </div>
+
+          <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2">
+            <div className="relative flex-1">
+              <input
+                type={showGeminiKey ? "text" : "password"}
+                value={geminiKeyInput}
+                onChange={(e) => setGeminiKeyInput(e.target.value)}
+                autoComplete="off"
+                placeholder={
+                  geminiConfig?.configured
+                    ? "Cole uma nova chave AIza... para substituir a atual"
+                    : "Cole sua chave da Gemini API (AIza...)"
+                }
+                aria-label="Chave da API Gemini"
+                className="w-full pl-3 pr-9 py-2 text-xs font-mono-tabular text-slate-900 bg-white border border-indigo-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-indigo-600"
+              />
+              <button
+                type="button"
+                onClick={() => setShowGeminiKey((prev) => !prev)}
+                aria-label={showGeminiKey ? "Ocultar chave" : "Mostrar chave"}
+                className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-700"
+              >
+                {showGeminiKey ? (
+                  <EyeOff className="w-4 h-4" />
+                ) : (
+                  <Eye className="w-4 h-4" />
+                )}
+              </button>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2 shrink-0">
+              <button
+                type="submit"
+                disabled={isSavingGemini || geminiKeyInput.trim().length < 10}
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-white bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 rounded-lg transition-colors"
+              >
+                <KeyRound className="w-3.5 h-3.5" />
+                {isSavingGemini ? "Salvando..." : "Salvar Chave Gemini"}
+              </button>
+
+              <button
+                type="button"
+                onClick={handleTestGeminiKey}
+                disabled={
+                  isTestingGemini ||
+                  (!geminiKeyInput.trim() && !geminiConfig?.configured)
+                }
+                className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold text-indigo-800 bg-white border border-indigo-200 hover:bg-indigo-100 disabled:opacity-50 rounded-lg transition-colors"
+              >
+                {isTestingGemini ? "Testando..." : "Testar Conexão"}
+              </button>
+
+              {geminiConfig?.source === "admin-ui" && (
+                <button
+                  type="button"
+                  onClick={handleClearGeminiKey}
+                  disabled={isSavingGemini}
+                  className="inline-flex items-center gap-1 px-2.5 py-2 text-xs font-medium text-red-700 bg-red-50 hover:bg-red-100 border border-red-200 rounded-lg transition-colors"
+                >
+                  <Trash2 className="w-3.5 h-3.5" />
+                  Remover Chave
+                </button>
+              )}
+            </div>
+          </div>
+
+          {geminiTestResult && (
+            <div
+              className={`p-2.5 rounded-lg text-xs border ${
+                geminiTestResult.ok
+                  ? "bg-emerald-50 border-emerald-200 text-emerald-900"
+                  : "bg-red-50 border-red-200 text-red-900"
+              }`}
+            >
+              {geminiTestResult.message}
+            </div>
+          )}
+        </form>
 
         {/* Section 1: Search Engine Anti-Indexing & Production Secrets Status */}
         <div className="border border-emerald-200 bg-emerald-50/40 rounded-xl p-4 space-y-3">
