@@ -1,0 +1,162 @@
+{
+  "entities": {
+    "SavedAnalysis": {
+      "title": "SavedAnalysis",
+      "description": "Represents a saved qualitative survey analysis, Word Cloud clusters, and fluid strategic report shared across Intercept Brasil team users.",
+      "type": "object",
+      "properties": {
+        "title": {
+          "type": "string",
+          "description": "Display title of the saved analysis.",
+          "minLength": 1,
+          "maxLength": 160
+        },
+        "surveyQuestion": {
+          "type": "string",
+          "description": "The open-ended survey question (extracted from CSV header or contextualized).",
+          "minLength": 1,
+          "maxLength": 500
+        },
+        "executiveSummary": {
+          "type": "string",
+          "description": "Concise executive summary of the findings.",
+          "minLength": 1,
+          "maxLength": 1200
+        },
+        "analyticalReport": {
+          "type": "string",
+          "description": "Fluid multi-paragraph strategic analytical report.",
+          "minLength": 1,
+          "maxLength": 15000
+        },
+        "sourceLabel": {
+          "type": "string",
+          "description": "Origin file name (e.g. CSV name) or corpus description.",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "totalWordsRaw": {
+          "type": "integer",
+          "description": "Total words analyzed in the responses."
+        },
+        "totalConnectorsRemoved": {
+          "type": "integer",
+          "description": "Total grammatical connectors removed."
+        },
+        "totalRespondents": {
+          "type": "integer",
+          "description": "Optional total number of unique respondents analyzed."
+        },
+        "clusters": {
+          "type": "array",
+          "description": "Bounded list of up to 60 Word Cloud concept cluster maps."
+        },
+        "visibility": {
+          "type": "string",
+          "description": "Access scope for list queries ('team' or 'private').",
+          "enum": ["team", "private"]
+        },
+        "authorId": {
+          "type": "string",
+          "description": "Firebase Auth UID of the analyst who saved the analysis.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "authorName": {
+          "type": "string",
+          "description": "Display name of the analyst (non-PII).",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the analysis was created."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the analysis was last updated."
+        }
+      },
+      "required": [
+        "title",
+        "surveyQuestion",
+        "executiveSummary",
+        "analyticalReport",
+        "sourceLabel",
+        "totalWordsRaw",
+        "totalConnectorsRemoved",
+        "clusters",
+        "visibility",
+        "authorId",
+        "authorName",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "AdminRole": {
+      "title": "AdminRole",
+      "description": "Trusted admin role assignment keyed by Firebase UID.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "grantedBy": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["uid", "grantedBy", "createdAt"]
+    },
+    "TeamMemberRole": {
+      "title": "TeamMemberRole",
+      "description": "Explicit team member allowlist entry keyed by Firebase UID.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "grantedBy": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["uid", "grantedBy", "createdAt"]
+    }
+  },
+  "firestore": {
+    "/savedAnalyses/{analysisId}": {
+      "schema": { "$ref": "#/entities/SavedAnalysis" },
+      "description": "Collection of saved Word Cloud and qualitative survey analyses shared among team members."
+    },
+    "/admins/{adminUid}": {
+      "schema": { "$ref": "#/entities/AdminRole" },
+      "description": "Trusted collection of administrator UIDs."
+    },
+    "/teamMembers/{memberUid}": {
+      "schema": { "$ref": "#/entities/TeamMemberRole" },
+      "description": "Trusted allowlist of authorized external team member UIDs."
+    }
+  }
+}

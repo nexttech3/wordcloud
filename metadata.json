@@ -1,0 +1,6 @@
+{
+  "name": "LéxicoNuvem — Word Cloud Inteligente em Português",
+  "description": "Gerador inteligente de nuvem de palavras em português com remoção automática de conectores, foco em termos estratégicos, aglutinação semântica de sinônimos e estúdio de design customizável.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

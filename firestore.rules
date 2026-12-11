@@ -1,0 +1,210 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // ===============================================================
+    // Assumed Data Model
+    // ===============================================================
+    //
+    // Collection: /admins/{adminUid}
+    // Document ID: valid ID (1..128 chars, [a-zA-Z0-9_-]) matching target admin UID
+    // Fields:
+    //   - uid: string (required, immutable, matches document ID)
+    //   - grantedBy: string (required, immutable, matches request.auth.uid)
+    //   - createdAt: timestamp (required, immutable, == request.time)
+    //
+    // Collection: /teamMembers/{memberUid}
+    // Document ID: valid ID (1..128 chars, [a-zA-Z0-9_-]) matching target member UID
+    // Fields:
+    //   - uid: string (required, immutable, matches document ID)
+    //   - grantedBy: string (required, immutable, matches request.auth.uid)
+    //   - createdAt: timestamp (required, immutable, == request.time)
+    //
+    // Collection: /savedAnalyses/{analysisId}
+    // Document ID: valid ID (1..128 chars, [a-zA-Z0-9_-])
+    // Fields:
+    //   - title: string (required, 1..160 chars)
+    //   - surveyQuestion: string (required, 1..500 chars)
+    //   - executiveSummary: string (required, 1..1200 chars)
+    //   - analyticalReport: string (required, 1..15000 chars)
+    //   - sourceLabel: string (required, 1..200 chars)
+    //   - totalWordsRaw: int (required, 0..10000000)
+    //   - totalConnectorsRemoved: int (required, 0..10000000)
+    //   - totalRespondents: int (optional, 0..10000000)
+    //   - clusters: list (required, 1..60 items, clusters[0] is map)
+    //   - visibility: string (required, 'team' | 'private')
+    //   - authorId: string (required, immutable, valid ID == request.auth.uid)
+    //   - authorName: string (required, 1..120 chars)
+    //   - createdAt: timestamp (required, immutable, == request.time on create)
+    //   - updatedAt: timestamp (required, == request.time on create/update)
+    //
+    // ===============================================================
+
+    // 0. Global Safety Net (Default Deny)
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // Hardened Global Primitives
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null && request.auth.token.email_verified == true;
+    }
+
+    function isAdmin() {
+      return isSignedIn() && (
+        request.auth.token.email == 'pedro.resende@tibinvestiga.com.br' ||
+        exists(/databases/$(database)/documents/admins/$(request.auth.uid))
+      );
+    }
+
+    function isTeamMember() {
+      return isSignedIn() && (
+        (request.auth.token.email is string &&
+          request.auth.token.email.matches('^[^@]+@tibinvestiga\\.com\\.br$')) ||
+        exists(/databases/$(database)/documents/admins/$(request.auth.uid)) ||
+        exists(/databases/$(database)/documents/teamMembers/$(request.auth.uid))
+      );
+    }
+
+    function isValidRoleGrant(data) {
+      return data.keys().hasAll(['uid', 'grantedBy', 'createdAt']) &&
+        data.keys().hasOnly(['uid', 'grantedBy', 'createdAt']) &&
+        isValidId(data.uid) &&
+        isValidId(data.grantedBy) &&
+        data.grantedBy == request.auth.uid &&
+        data.createdAt is timestamp;
+    }
+
+    function isValidAdminRole(data) {
+      return isValidRoleGrant(data);
+    }
+
+    function isValidTeamMember(data) {
+      return isValidRoleGrant(data);
+    }
+
+    function isValidSavedAnalysis(data) {
+      return data.keys().hasAll([
+          'title',
+          'surveyQuestion',
+          'executiveSummary',
+          'analyticalReport',
+          'sourceLabel',
+          'totalWordsRaw',
+          'totalConnectorsRemoved',
+          'clusters',
+          'visibility',
+          'authorId',
+          'authorName',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'title',
+          'surveyQuestion',
+          'executiveSummary',
+          'analyticalReport',
+          'sourceLabel',
+          'totalWordsRaw',
+          'totalConnectorsRemoved',
+          'totalRespondents',
+          'clusters',
+          'visibility',
+          'authorId',
+          'authorName',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        data.title is string && data.title.size() >= 1 && data.title.size() <= 160 &&
+        data.surveyQuestion is string && data.surveyQuestion.size() >= 1 && data.surveyQuestion.size() <= 500 &&
+        data.executiveSummary is string && data.executiveSummary.size() >= 1 && data.executiveSummary.size() <= 1200 &&
+        data.analyticalReport is string && data.analyticalReport.size() >= 1 && data.analyticalReport.size() <= 15000 &&
+        data.sourceLabel is string && data.sourceLabel.size() >= 1 && data.sourceLabel.size() <= 200 &&
+        data.totalWordsRaw is int && data.totalWordsRaw >= 0 && data.totalWordsRaw <= 10000000 &&
+        data.totalConnectorsRemoved is int && data.totalConnectorsRemoved >= 0 && data.totalConnectorsRemoved <= 10000000 &&
+        (!('totalRespondents' in data) || (data.totalRespondents is int && data.totalRespondents >= 0 && data.totalRespondents <= 10000000)) &&
+        data.clusters is list && data.clusters.size() >= 1 && data.clusters.size() <= 60 && data.clusters[0] is map &&
+        data.visibility is string && (data.visibility == 'team' || data.visibility == 'private') &&
+        isValidId(data.authorId) &&
+        data.authorId == request.auth.uid &&
+        data.authorName is string && data.authorName.size() >= 1 && data.authorName.size() <= 120 &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    // Collection: /admins/{adminUid}
+    match /admins/{adminUid} {
+      allow get: if isSignedIn() && isValidId(adminUid) && (request.auth.uid == adminUid || isAdmin());
+      allow list: if isAdmin() && resource.data.uid is string;
+      allow create: if isAdmin() && isValidId(adminUid) && isValidAdminRole(incoming()) && incoming().uid == adminUid && incoming().createdAt == request.time;
+      allow update: if false;
+      allow delete: if isAdmin() && isValidId(adminUid);
+    }
+
+    // Collection: /teamMembers/{memberUid}
+    match /teamMembers/{memberUid} {
+      allow get: if isSignedIn() && isValidId(memberUid) && (request.auth.uid == memberUid || isAdmin());
+      allow list: if isAdmin() && resource.data.uid is string;
+      allow create: if isAdmin() && isValidId(memberUid) && isValidTeamMember(incoming()) && incoming().uid == memberUid && incoming().createdAt == request.time;
+      allow update: if false;
+      allow delete: if isAdmin() && isValidId(memberUid);
+    }
+
+    // Collection: /savedAnalyses/{analysisId}
+    match /savedAnalyses/{analysisId} {
+      allow get: if isTeamMember() && isValidId(analysisId) && (
+        existing().visibility == 'team' ||
+        existing().authorId == request.auth.uid ||
+        isAdmin()
+      );
+
+      allow list: if isTeamMember() && (
+        resource.data.visibility == 'team' ||
+        resource.data.authorId == request.auth.uid
+      );
+
+      allow create: if isTeamMember() &&
+        isValidId(analysisId) &&
+        isValidSavedAnalysis(incoming()) &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+
+      allow update: if isTeamMember() &&
+        isValidId(analysisId) &&
+        isValidSavedAnalysis(incoming()) &&
+        incoming().authorId == existing().authorId &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time && (
+          isAdmin() ||
+          (
+            existing().authorId == request.auth.uid &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'title',
+              'executiveSummary',
+              'analyticalReport',
+              'visibility',
+              'clusters',
+              'totalRespondents',
+              'updatedAt'
+            ])
+          )
+        );
+
+      allow delete: if isTeamMember() && isValidId(analysisId) && (
+        existing().authorId == request.auth.uid ||
+        isAdmin()
+      );
+    }
+  }
+}
