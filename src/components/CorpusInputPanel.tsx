@@ -62,6 +62,7 @@ export const CorpusInputPanel: React.FC<CorpusInputPanelProps> = ({
             fileName: file.name,
             rawCsvContent: content,
             extractedResponsesText: parsed.responsesText,
+            responses: parsed.structuredResponses,
             detectedQuestion: parsed.detectedQuestion,
             rowCount: parsed.importedRowCount,
             sizeBytes: file.size,

@@ -106,32 +106,19 @@ export default function App() {
 
   useEffect(() => {
     let mounted = true;
-    Promise.allSettled([
-      fetch("/api/auth/status", { credentials: "same-origin" }).then((r) =>
-        r.json()
-      ),
-      fetch("/api/auth/me", { credentials: "same-origin" }).then((r) =>
-        r.ok ? r.json() : null
-      ),
-    ])
-      .then(([statusResult, meResult]) => {
-        if (!mounted) return;
-        if (statusResult.status === "fulfilled" && statusResult.value) {
-          setRequiresInitialSetup(Boolean(statusResult.value.requiresSetup));
-          if (statusResult.value.defaultAdminEmailHint) {
-            setDefaultAdminEmailHint(
-              statusResult.value.defaultAdminEmailHint
-            );
-          }
+    fetch("/api/auth/status", { credentials: "same-origin" })
+      .then((r) => (r.ok ? r.json() : null))
+      .then((statusData) => {
+        if (!mounted || !statusData) return;
+        setRequiresInitialSetup(Boolean(statusData.requiresSetup));
+        if (statusData.defaultAdminEmailHint) {
+          setDefaultAdminEmailHint(statusData.defaultAdminEmailHint);
         }
-        if (
-          meResult.status === "fulfilled" &&
-          meResult.value &&
-          meResult.value.user
-        ) {
-          setCurrentUser(meResult.value.user as AuthenticatedUser);
+        if (statusData.user) {
+          setCurrentUser(statusData.user as AuthenticatedUser);
         }
       })
+      .catch(() => undefined)
       .finally(() => {
         if (mounted) setAuthStatusLoaded(true);
       });
@@ -205,12 +192,13 @@ export default function App() {
   const corpusStats = useMemo(
     () =>
       computeCorpusStats(
-        effectiveTextForAnalysis,
+        uploadedCsv ? uploadedCsv.responses : corpusText,
         analysisConfig.customStopwords,
         analysisConfig.minWordLength
       ),
     [
-      effectiveTextForAnalysis,
+      uploadedCsv,
+      corpusText,
       analysisConfig.customStopwords,
       analysisConfig.minWordLength,
     ]
@@ -252,9 +240,14 @@ export default function App() {
     null
   );
   const [isLoadingAi, setIsLoadingAi] = useState<boolean>(false);
+  const [analysisStartedAt, setAnalysisStartedAt] = useState<number | null>(
+    null
+  );
+  const [lastHeartbeatAt, setLastHeartbeatAt] = useState<number | null>(null);
   const [isDeepDivingCluster, setIsDeepDivingCluster] =
     useState<boolean>(false);
   const [aiError, setAiError] = useState<string | null>(null);
+  const [showErrorLogs, setShowErrorLogs] = useState<boolean>(false);
 
   const interactionTraces = isLoadingAi
     ? liveTraces
@@ -417,8 +410,12 @@ export default function App() {
 
   const handleRunDeepAiAnalysis = async () => {
     if (!effectiveTextForAnalysis.trim()) return;
+    const startedNow = Date.now();
     setIsLoadingAi(true);
+    setAnalysisStartedAt(startedNow);
+    setLastHeartbeatAt(startedNow);
     setAiError(null);
+    setShowErrorLogs(false);
     setLiveTraces([]);
 
     const collectedTraces: InteractionStepTrace[] = [];
@@ -442,6 +439,23 @@ export default function App() {
           maxTerms: analysisConfig.maxClusters,
         }),
       });
+
+      if (!response.ok) {
+        const errBody = await response.text().catch(() => "");
+        let parsedMsg = "";
+        try {
+          parsedMsg = (JSON.parse(errBody) as { error?: string }).error || "";
+        } catch {
+          parsedMsg = errBody.slice(0, 220);
+        }
+        if (response.status === 401) {
+          setAuthToken(null);
+          setCurrentUser(null);
+        }
+        throw new Error(
+          parsedMsg || `Erro HTTP ${response.status} ao iniciar a análise.`
+        );
+      }
 
       if (!response.body) {
         throw new Error("Stream de resposta não disponível no navegador.");
@@ -482,7 +496,12 @@ export default function App() {
         if (data.error) {
           throw new Error(data.error);
         }
-        if (Array.isArray(data.clusters) && data.clusters.length > 0) {
+        if (!Array.isArray(data.clusters) || data.clusters.length === 0) {
+          throw new Error(
+            "O servidor concluiu a análise, mas nenhum conceito válido foi retornado para a nuvem."
+          );
+        }
+        {
           const sentences = effectiveTextForAnalysis
             .split(/(?<=[.!?;\n])\s+/)
             .map((s) => s.trim())
@@ -593,6 +612,42 @@ export default function App() {
         }
       };
 
+      const processNdjsonLine = (rawLine: string) => {
+        const line = rawLine.trim();
+        if (!line) return;
+
+        let event: {
+          type?: string;
+          trace?: InteractionStepTrace;
+          error?: string;
+          data?: Parameters<typeof applyFinalData>[0];
+        } | null = null;
+        try {
+          event = JSON.parse(line);
+        } catch {
+          return;
+        }
+        if (!event) return;
+
+        if (event.type === "heartbeat") {
+          setLastHeartbeatAt(Date.now());
+        } else if (event.type === "trace" && event.trace) {
+          const stampedTrace: InteractionStepTrace = {
+            ...event.trace,
+            timestamp: Date.now(),
+          };
+          setLastHeartbeatAt(Date.now());
+          collectedTraces.push(stampedTrace);
+          setLiveTraces((prev) => [...prev, stampedTrace]);
+        } else if (event.type === "error") {
+          throw new Error(
+            event.error || "Erro durante o processamento nos agentes."
+          );
+        } else if (event.type === "result" && event.data) {
+          applyFinalData(event.data);
+        }
+      };
+
       while (true) {
         const { value, done } = await reader.read();
         if (done) break;
@@ -600,33 +655,21 @@ export default function App() {
 
         let newlineIdx = buffer.indexOf("\n");
         while (newlineIdx !== -1) {
-          const line = buffer.slice(0, newlineIdx).trim();
+          const line = buffer.slice(0, newlineIdx);
           buffer = buffer.slice(newlineIdx + 1);
           newlineIdx = buffer.indexOf("\n");
-
-          if (!line) continue;
-          const event = JSON.parse(line);
-          if (event.type === "trace" && event.trace) {
-            collectedTraces.push(event.trace as InteractionStepTrace);
-            setLiveTraces((prev) => [...prev, event.trace]);
-          } else if (event.type === "error") {
-            throw new Error(
-              event.error || "Erro durante o processamento nos agentes."
-            );
-          } else if (event.type === "result" && event.data) {
-            applyFinalData(event.data);
-          }
+          processNdjsonLine(line);
         }
       }
 
-      // Process any remaining line in buffer
       if (buffer.trim() && !receivedFinalResult) {
-        const event = JSON.parse(buffer.trim());
-        if (event.type === "error") {
-          throw new Error(event.error);
-        } else if (event.type === "result" && event.data) {
-          applyFinalData(event.data);
-        }
+        processNdjsonLine(buffer);
+      }
+
+      if (!receivedFinalResult) {
+        throw new Error(
+          "A conexão com o servidor foi encerrada antes de receber o resultado final (possível timeout de 5 min do Cloud Run ou interrupção de rede). Confira o log da execução abaixo e configure o Request Timeout no Cloud Run para 900s (--timeout=900)."
+        );
       }
     } catch (err: unknown) {
       const msg =
@@ -636,6 +679,8 @@ export default function App() {
       setAiError(msg);
     } finally {
       setIsLoadingAi(false);
+      setAnalysisStartedAt(null);
+      setLastHeartbeatAt(null);
     }
   };
 
@@ -1118,7 +1163,7 @@ export default function App() {
           </div>
         </div>
 
-        {/* Warning Banner if qualitative corpus exceeded 500k char limit in direct mode */}
+        {/* Warning Banner if qualitative corpus exceeded 500k char limit */}
         {aiAnalysisState?.truncatedForQualitative && (
           <div
             role="status"
@@ -1126,9 +1171,9 @@ export default function App() {
           >
             <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0" />
             <span>
-              <strong>Aviso de Volume:</strong> O corpus ultrapassou 500.000
-              caracteres no modo direto; utilize o modo Sessão Antigravity para
-              processar o arquivo completo no sandbox.
+              <strong>Aviso de Volume:</strong> Quantificação e citações foram
+              verificadas em 100% das respostas; apenas a leitura qualitativa
+              utilizou amostra devido ao volume (&gt; 500 mil caracteres).
             </span>
           </div>
         )}
@@ -1137,33 +1182,69 @@ export default function App() {
         {aiError && (
           <div
             role="alert"
-            className="border border-red-200 bg-red-50 text-red-900 rounded-xl px-4 py-3 flex items-center justify-between gap-4 text-xs"
+            className="border border-red-200 bg-red-50 text-red-900 rounded-xl px-4 py-3 space-y-2.5 text-xs"
           >
-            <div className="flex items-center gap-2.5">
-              <AlertCircle className="w-4 h-4 text-red-600 shrink-0" />
-              <span>
-                <strong>Aviso na análise com agentes:</strong> {aiError}
-              </span>
-            </div>
-            <div className="flex items-center gap-3 shrink-0">
-              {currentUser.role === "admin" &&
-                /GEMINI_API_KEY/i.test(aiError) && (
+            <div className="flex flex-wrap items-center justify-between gap-4">
+              <div className="flex items-center gap-2.5">
+                <AlertCircle className="w-4 h-4 text-red-600 shrink-0" />
+                <span>
+                  <strong>Aviso na análise com agentes:</strong> {aiError}
+                </span>
+              </div>
+              <div className="flex items-center gap-3 shrink-0">
+                {liveTraces.length > 0 && (
                   <button
                     type="button"
-                    onClick={() => setIsAdminModalOpen(true)}
-                    className="px-2.5 py-1 font-semibold text-white bg-indigo-600 hover:bg-indigo-700 rounded-md transition-colors"
+                    onClick={() => setShowErrorLogs((prev) => !prev)}
+                    className="px-2.5 py-1 font-semibold text-red-800 bg-white border border-red-200 hover:bg-red-100 rounded-md transition-colors"
                   >
-                    Configurar API Gemini
+                    {showErrorLogs
+                      ? "Ocultar log"
+                      : `Ver log da última execução (${liveTraces.length} eventos)`}
                   </button>
                 )}
-              <button
-                type="button"
-                onClick={() => setAiError(null)}
-                className="font-semibold text-red-700 hover:underline"
-              >
-                Fechar
-              </button>
+                {currentUser.role === "admin" &&
+                  /GEMINI_API_KEY/i.test(aiError) && (
+                    <button
+                      type="button"
+                      onClick={() => setIsAdminModalOpen(true)}
+                      className="px-2.5 py-1 font-semibold text-white bg-indigo-600 hover:bg-indigo-700 rounded-md transition-colors"
+                    >
+                      Configurar API Gemini
+                    </button>
+                  )}
+                <button
+                  type="button"
+                  onClick={() => setAiError(null)}
+                  className="font-semibold text-red-700 hover:underline"
+                >
+                  Fechar
+                </button>
+              </div>
             </div>
+
+            {showErrorLogs && liveTraces.length > 0 && (
+              <div className="bg-slate-950 text-slate-200 rounded-lg p-3 max-h-48 overflow-y-auto space-y-1.5 font-mono-tabular text-[11px]">
+                {liveTraces.map((tr, idx) => (
+                  <div
+                    key={idx}
+                    className="border-b border-slate-800/80 pb-1.5 last:border-b-0 last:pb-0"
+                  >
+                    <div className="flex items-center justify-between gap-2 text-indigo-300 font-semibold">
+                      <span>{tr.title}</span>
+                      <span className="text-[10px] text-slate-400">
+                        {tr.phase} · {tr.stepType}
+                      </span>
+                    </div>
+                    {tr.detail && (
+                      <div className="text-slate-300 mt-0.5 whitespace-pre-wrap break-words">
+                        {tr.detail.slice(0, 260)}
+                      </div>
+                    )}
+                  </div>
+                ))}
+              </div>
+            )}
           </div>
         )}
 
@@ -1199,6 +1280,8 @@ export default function App() {
               onSelectCluster={setSelectedClusterId}
               isLoadingAi={isLoadingAi}
               liveTraces={interactionTraces}
+              analysisStartedAt={analysisStartedAt}
+              lastHeartbeatAt={lastHeartbeatAt}
               onRunAnalysis={handleRunDeepAiAnalysis}
               hasInputData={Boolean(effectiveTextForAnalysis.trim())}
               inputSummary={

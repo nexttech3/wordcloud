@@ -4,7 +4,25 @@ Todas as mudanças relevantes de arquitetura, funcionalidades, persistência e s
 
 ---
 
-## [2026-12-11] Biblioteca de Análises Compartilhada & Persistência Cloud Run (Firestore)
+## [2026-12-11] Barra de Progresso ao Vivo, Auditoria Determinística (`id_respondente`) e Fix `401`
+
+### Adicionado & Corrigido
+- **Barra de Progresso Real, Cronômetro, Heartbeat e Log ao Vivo (`src/components/WordCloudCanvas.tsx`)**:
+  - Indicador estruturado (`Fase 1 de 2` → `Fase 2 de 2`) com barra de progresso (`6%` a `100%`), 3 cards de status (`Agente 1 · Python`, `Agente 2 · Qualitativo`, `Etapa 2 · Classificador`), cronômetro (`MM:SS`), status da conexão em tempo real (`Conexão ativa · último sinal há Xs`) e caixa de **Log em Tempo Real** com scroll automático.
+- **Fim da Falha Silenciosa & Melhorias na Etapa 2 (`server.ts`, `src/App.tsx`)**:
+  - Detecta encerramento prematuro do stream NDJSON (ex.: timeout de 5 min do Cloud Run) ou retorno com `clusters` vazios e exibe erro explícito com botão **"Ver log da última execução"** preservando todos os eventos recebidos.
+  - Timeouts calibrados (`180s` por agente na Etapa 1, `120s` na Etapa 2 Antigravity e `90s` no Classificador estruturado rápido com `thinking_level: "low"` e amostra balanceada de até 45k chars).
+- **Eliminação do `401` Ruidoso no Carregamento Inicial (`server.ts`, `src/App.tsx`)**:
+  - `GET /api/auth/status` agora já inclui `user` (quando autenticado), removendo a chamada anônima a `/api/auth/me` antes do login. Se `/api/analyze-corpus` receber `401` por sessão expirada, limpa o estado local e volta para a tela de login.
+- **Modelo Único de Respondentes (`id_respondente`) & Auditoria Determinística (`src/utils/portugueseNlp.ts`, `server.ts`, `src/components/CorpusInputPanel.tsx`)**:
+  - `parseSurveyCsvOrText` agora extrai `structuredResponses: SurveyResponseRow[]` (preservando parágrafos internos dentro da mesma célula para que 1 linha RFC 4180 = 1 respondente) e detecta/preserva coluna numérica `ID` em CSVs multi-coluna.
+  - O arquivo montado no sandbox Antigravity (`data/pesquisa.csv`) usa formato RFC 4180 padronizado com `id_respondente` e informa o total exato `N` aos agentes (`csv.DictReader`).
+  - Nova função `verifyAndAuditClusters` recalcula deterministicamente `totalCount`, `respondentCount` e `respondentPct` sobre **100% das respostas reais** usando contagem por fronteira de palavra Unicode (evitando falsos positivos de substring como `"rio"` dentro de `"prioridade"` e suportando expressões compostas como `"violência policial"`), descarta termos alucinados com 0 ocorrências e valida/substitui citações não literais em `contexts`.
+- **Cloud Run Timeout (`README.md`)**: documentada recomendação de configurar `--timeout=900` (15 min) no Cloud Run preservando *scale-to-zero*.
+
+---
+
+## [2026-12-11] `d719a05` — Biblioteca de Análises Compartilhada & Persistência Cloud Run (Firestore)
 
 ### Adicionado
 - **Espaço Dedicado da Biblioteca (`src/components/AnalysisLibraryView.tsx`)**:

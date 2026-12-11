@@ -51,6 +51,12 @@ export interface InteractionStepTrace {
   stepType: string;
   title: string;
   detail: string;
+  timestamp?: number;
+}
+
+export interface SurveyResponseRow {
+  id: string;
+  text: string;
 }
 
 export interface CorpusStats {
@@ -91,6 +97,7 @@ export interface UploadedCsvFile {
   fileName: string;
   rawCsvContent: string;
   extractedResponsesText: string;
+  responses: SurveyResponseRow[];
   detectedQuestion?: string;
   rowCount: number;
   sizeBytes: number;
@@ -258,11 +265,34 @@ export function inferCategory(_canonical: string): string {
 }
 
 /**
+ * Splits pasted plain text into respondent rows using a single consistent rule:
+ * blank lines (\n\s*\n+) when present, otherwise single line breaks (\n+).
+ */
+export function splitPastedResponses(rawText: string): SurveyResponseRow[] {
+  const trimmedText = (rawText || "").trim();
+  if (!trimmedText) return [];
+  const parts = (
+    /\n\s*\n/.test(trimmedText)
+      ? trimmedText.split(/\n\s*\n+/)
+      : trimmedText.split(/\n+/)
+  )
+    .map((r) => r.trim())
+    .filter((r) => r.length > 1);
+
+  return parts.map((text, idx) => ({
+    id: String(idx + 1),
+    text,
+  }));
+}
+
+/**
  * Computes strictly factual raw counts (words, connectors removed, respondent rows)
  * without generating any fixed themes, categories, or synthetic analytical prose.
+ * Accepts either structured CSV rows (preserving internal multi-paragraph breaks)
+ * or raw pasted text.
  */
 export function computeCorpusStats(
-  text: string,
+  input: string | string[] | SurveyResponseRow[],
   customStopwords: string[] = [],
   minWordLength = 3
 ): CorpusStats {
@@ -272,15 +302,11 @@ export function computeCorpusStats(
       .filter(Boolean)
   );
 
-  const trimmedText = text.trim();
-  const responses = trimmedText
-    ? (/\n\s*\n/.test(trimmedText)
-        ? trimmedText.split(/\n\s*\n+/)
-        : trimmedText.split(/\n+/)
-      )
-        .map((r) => r.trim())
+  const responses: string[] = Array.isArray(input)
+    ? input
+        .map((r) => (typeof r === "string" ? r : r?.text || "").trim())
         .filter((r) => r.length > 1)
-    : [];
+    : splitPastedResponses(input || "").map((r) => r.text);
 
   let totalWordsRaw = 0;
   let totalConnectorsRemoved = 0;
@@ -1024,6 +1050,7 @@ export function parseSurveyCsvOrText(
   responsesText: string;
   importedRowCount: number;
   responses?: string[];
+  structuredResponses: SurveyResponseRow[];
 } {
   const normalized = rawContent
     .replace(/^\uFEFF/, "")
@@ -1031,21 +1058,25 @@ export function parseSurveyCsvOrText(
     .replace(/\r/g, "\n")
     .trim();
   if (!normalized) {
-    return { responsesText: "", importedRowCount: 0, responses: [] };
+    return {
+      responsesText: "",
+      importedRowCount: 0,
+      responses: [],
+      structuredResponses: [],
+    };
   }
 
   const isCsvFile = fileName.toLowerCase().endsWith(".csv");
   const singleColRecords = parseRfc4180Records(normalized, null);
 
   if (singleColRecords.length < 2) {
-    const fallbackResponses = normalized
-      .split(/\n+/)
-      .map((l) => l.trim())
-      .filter(Boolean);
+    const structured = splitPastedResponses(normalized);
+    const fallbackResponses = structured.map((r) => r.text);
     return {
       responsesText: normalized,
       importedRowCount: fallbackResponses.length,
       responses: fallbackResponses,
+      structuredResponses: structured,
     };
   }
 
@@ -1079,11 +1110,18 @@ export function parseSurveyCsvOrText(
         .filter((cell) => cell.length > 1);
 
       if (fullFirstLineQuestion && singleColResponses.length > 0) {
+        const structured: SurveyResponseRow[] = singleColResponses.map(
+          (text, idx) => ({
+            id: String(idx + 1),
+            text,
+          })
+        );
         return {
           detectedQuestion: fullFirstLineQuestion,
           responsesText: singleColResponses.join("\n\n"),
           importedRowCount: singleColResponses.length,
           responses: singleColResponses,
+          structuredResponses: structured,
         };
       }
     }
@@ -1111,10 +1149,58 @@ export function parseSurveyCsvOrText(
       }
     }
 
+    // Detect an optional ID column in multi-column CSVs
+    let idColIndex = -1;
+    if (headerCells.length > 1) {
+      idColIndex = headerCells.findIndex(
+        (h, col) =>
+          col !== bestColIndex &&
+          /^(id|id_respondente|respondent_id|codigo|código|num|n[º°]?|#)$/i.test(
+            (h || "").trim()
+          )
+      );
+      if (idColIndex === -1) {
+        const activeRows = dataRows.filter(
+          (row) => (row[bestColIndex] || "").trim().length > 1
+        );
+        for (let col = 0; col < headerCells.length; col++) {
+          if (col === bestColIndex) continue;
+          const seenVals = new Set<string>();
+          let shortNonEmpty = 0;
+          for (const row of activeRows) {
+            const v = (row[col] || "").trim();
+            if (v && v.length <= 32 && !/\s/.test(v)) {
+              shortNonEmpty++;
+              seenVals.add(v);
+            }
+          }
+          if (
+            activeRows.length > 0 &&
+            shortNonEmpty / activeRows.length >= 0.85 &&
+            seenVals.size === shortNonEmpty
+          ) {
+            idColIndex = col;
+            break;
+          }
+        }
+      }
+    }
+
     const candidateHeader = (headerCells[bestColIndex] || "").trim();
-    const extractedResponses = dataRows
-      .map((row) => (row[bestColIndex] || "").trim())
-      .filter((cell) => cell.length > 1);
+    const seenIds = new Set<string>();
+    const structuredResponses: SurveyResponseRow[] = [];
+    for (let i = 0; i < dataRows.length; i++) {
+      const text = (dataRows[i][bestColIndex] || "").trim();
+      if (text.length <= 1) continue;
+      const rawId = idColIndex >= 0 ? (dataRows[i][idColIndex] || "").trim() : "";
+      let uniqueId = rawId || String(structuredResponses.length + 1);
+      if (seenIds.has(uniqueId)) {
+        uniqueId = `${uniqueId}_${structuredResponses.length + 1}`;
+      }
+      seenIds.add(uniqueId);
+      structuredResponses.push({ id: uniqueId, text });
+    }
+    const extractedResponses = structuredResponses.map((r) => r.text);
 
     if (candidateHeader && extractedResponses.length > 0) {
       return {
@@ -1122,6 +1208,7 @@ export function parseSurveyCsvOrText(
         responsesText: extractedResponses.join("\n\n"),
         importedRowCount: extractedResponses.length,
         responses: extractedResponses,
+        structuredResponses,
       };
     }
   }
@@ -1129,10 +1216,314 @@ export function parseSurveyCsvOrText(
   const plainLines = singleColRecords
     .map((r) => (r[0] || "").trim())
     .filter(Boolean);
+  const structuredPlain = plainLines.map((text, idx) => ({
+    id: String(idx + 1),
+    text,
+  }));
   return {
     responsesText: plainLines.join("\n\n") || normalized,
     importedRowCount: plainLines.length,
     responses: plainLines,
+    structuredResponses: structuredPlain,
+  };
+}
+
+export interface AuditedClusterOutput {
+  canonical: string;
+  totalCount: number;
+  respondentCount: number;
+  respondentPct: number;
+  strategicScore: number;
+  category: string;
+  rationale: string;
+  strategicExplanation: string;
+  synonyms: { word: string; count: number }[];
+  contexts: string[];
+  nuances: string[];
+  subthemes: ClusterSubtheme[];
+  associatedThemes: string[];
+}
+
+export interface ClusterAuditReport {
+  clusters: AuditedClusterOutput[];
+  totalRespondents: number;
+  droppedHallucinatedClustersCount: number;
+  replacedQuotesCount: number;
+}
+
+function normalizeLiteralText(input: string): string {
+  return stripAccents(input.toLowerCase())
+    .replace(/["'“”‘’«»]/g, "")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+function escapeRegexLiteral(str: string): string {
+  return str.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function countNormalizedTermOccurrences(
+  termNorm: string,
+  normTokens: string[],
+  normSpaceText: string
+): number {
+  if (!termNorm) return 0;
+  if (!/\s/.test(termNorm)) {
+    let count = 0;
+    for (const tok of normTokens) {
+      if (tok === termNorm) count++;
+    }
+    return count;
+  }
+  const regex = new RegExp(
+    `(?:^|[^a-z0-9])${escapeRegexLiteral(termNorm)}(?=$|[^a-z0-9])`,
+    "g"
+  );
+  let count = 0;
+  while (regex.exec(normSpaceText) !== null) {
+    count++;
+  }
+  return count;
+}
+
+function extractVerbatimSnippet(text: string, targetWords: string[]): string {
+  const cleanText = text.trim();
+  if (!cleanText) return "";
+  const sentences = cleanText
+    .split(/(?<=[.!?;\n])\s+/)
+    .map((s) => s.trim())
+    .filter((s) => s.length >= 12);
+
+  const chosen =
+    sentences.find((s) => sentenceMatchesWords(s, targetWords)) ||
+    sentences[0] ||
+    cleanText;
+
+  if (chosen.length <= 210) return chosen;
+  const sliced = chosen.slice(0, 207);
+  const lastSpace = sliced.lastIndexOf(" ");
+  const cut = lastSpace > 120 ? sliced.slice(0, lastSpace) : sliced;
+  return `${cut}...`;
+}
+
+/**
+ * Deterministically audits AI-classified clusters against 100% of real survey responses:
+ * - Recomputes exact synonym counts, totalCount, unique respondentCount, and respondentPct
+ * - Drops hallucinated concepts with 0 real occurrences in the corpus
+ * - Verifies each quoted context appears literally in a matching response, replacing paraphrased/invented quotes
+ */
+export function verifyAndAuditClusters(
+  rawClusters: Record<string, unknown>[],
+  responses: SurveyResponseRow[]
+): ClusterAuditReport {
+  const totalRespondents = responses.length;
+  if (totalRespondents === 0 || !Array.isArray(rawClusters)) {
+    return {
+      clusters: [],
+      totalRespondents,
+      droppedHallucinatedClustersCount: 0,
+      replacedQuotesCount: 0,
+    };
+  }
+
+  const indexedResponses = responses.map((r) => {
+    const lower = r.text.toLowerCase();
+    const normSpaceText = stripAccents(lower).replace(/\s+/g, " ").trim();
+    const normTokens = (normSpaceText.match(TOKEN_MATCH_REGEX) || []).map((t) =>
+      stripAccents(t.toLowerCase())
+    );
+    return {
+      id: r.id,
+      rawText: r.text,
+      normLiteral: normalizeLiteralText(r.text),
+      normSpaceText,
+      normTokens,
+    };
+  });
+
+  const audited: AuditedClusterOutput[] = [];
+  let droppedHallucinatedClustersCount = 0;
+  let replacedQuotesCount = 0;
+
+  for (const raw of rawClusters) {
+    const canonical = String(raw.canonical || "").trim();
+    if (!canonical) {
+      droppedHallucinatedClustersCount++;
+      continue;
+    }
+
+    const rawSynonyms = Array.isArray(raw.synonyms)
+      ? (raw.synonyms as { word?: unknown; count?: unknown }[])
+      : [];
+
+    // Deduplicate candidate terms by accent-stripped lowercase form
+    const termMap = new Map<string, string>();
+    for (const s of rawSynonyms) {
+      const displayWord = String(s?.word || "").trim();
+      const norm = stripAccents(displayWord.toLowerCase());
+      if (norm && !termMap.has(norm)) {
+        termMap.set(norm, displayWord);
+      }
+    }
+    const canonicalNorm = stripAccents(canonical.toLowerCase());
+    if (canonicalNorm && !termMap.has(canonicalNorm)) {
+      termMap.set(canonicalNorm, canonical.toLowerCase());
+    }
+
+    const candidateEntries = Array.from(termMap.entries());
+    const synonymTotals = new Map<string, number>();
+    const matchingResponses: typeof indexedResponses = [];
+
+    for (const resp of indexedResponses) {
+      let respMatched = false;
+      for (const [normTerm] of candidateEntries) {
+        const hits = countNormalizedTermOccurrences(
+          normTerm,
+          resp.normTokens,
+          resp.normSpaceText
+        );
+        if (hits > 0) {
+          respMatched = true;
+          synonymTotals.set(
+            normTerm,
+            (synonymTotals.get(normTerm) || 0) + hits
+          );
+        }
+      }
+      if (respMatched) {
+        matchingResponses.push(resp);
+      }
+    }
+
+    // Fallback to morphological stem matching if literal synonym forms missed inflections
+    if (matchingResponses.length === 0) {
+      const targetWords = candidateEntries.map(([, display]) => display);
+      for (const resp of indexedResponses) {
+        if (sentenceMatchesWords(resp.rawText, targetWords)) {
+          matchingResponses.push(resp);
+        }
+      }
+      if (matchingResponses.length > 0 && canonicalNorm) {
+        synonymTotals.set(canonicalNorm, matchingResponses.length);
+      }
+    }
+
+    if (matchingResponses.length === 0) {
+      droppedHallucinatedClustersCount++;
+      continue;
+    }
+
+    const respondentCount = matchingResponses.length;
+    const respondentPct =
+      Math.round((respondentCount / totalRespondents) * 1000) / 10;
+
+    const verifiedSynonyms = candidateEntries
+      .map(([normTerm, displayWord]) => ({
+        word: displayWord,
+        count: synonymTotals.get(normTerm) || 0,
+      }))
+      .filter((s) => s.count > 0)
+      .sort((a, b) => b.count - a.count)
+      .slice(0, 12);
+
+    const finalSynonyms =
+      verifiedSynonyms.length > 0
+        ? verifiedSynonyms
+        : [{ word: canonical.toLowerCase(), count: respondentCount }];
+
+    const sumOccurrences = finalSynonyms.reduce((acc, s) => acc + s.count, 0);
+    const totalCount = Math.max(respondentCount, sumOccurrences);
+
+    // Verify AI-proposed quotes literally exist in matching real responses
+    const aiContexts = Array.isArray(raw.contexts)
+      ? raw.contexts.map((q) => String(q || "").trim()).filter(Boolean)
+      : [];
+
+    const verifiedContexts: string[] = [];
+    const seenQuotes = new Set<string>();
+
+    for (const rawQuote of aiContexts) {
+      const unquoted = rawQuote
+        .replace(/^[“"'«\s]+|[”"'»\s]+$/g, "")
+        .replace(/^(?:\.\.\.|…)+|(?:\.\.\.|…)+$/g, "")
+        .trim();
+      const normCheck = normalizeLiteralText(unquoted);
+      if (normCheck.length < 12) {
+        replacedQuotesCount++;
+        continue;
+      }
+      const isLiteral = matchingResponses.some((r) =>
+        r.normLiteral.includes(normCheck)
+      );
+      if (isLiteral && !seenQuotes.has(normCheck)) {
+        seenQuotes.add(normCheck);
+        verifiedContexts.push(unquoted);
+      } else if (!isLiteral) {
+        replacedQuotesCount++;
+      }
+      if (verifiedContexts.length >= 3) break;
+    }
+
+    if (verifiedContexts.length < 2) {
+      const targetWords = [
+        canonical,
+        ...finalSynonyms.map((s) => s.word),
+      ];
+      for (const resp of matchingResponses) {
+        if (verifiedContexts.length >= 3) break;
+        const snippet = extractVerbatimSnippet(resp.rawText, targetWords);
+        const normSnip = normalizeLiteralText(
+          snippet.replace(/\.\.\.$/, "")
+        );
+        if (normSnip && !seenQuotes.has(normSnip)) {
+          seenQuotes.add(normSnip);
+          verifiedContexts.push(snippet);
+        }
+      }
+    }
+
+    const fluidExplanation = String(
+      raw.strategicExplanation ||
+        raw.rationale ||
+        "Conceito identificado nas respostas analisadas."
+    );
+
+    audited.push({
+      canonical,
+      totalCount,
+      respondentCount,
+      respondentPct,
+      strategicScore: Math.min(
+        100,
+        Math.max(1, Math.round(Number(raw.strategicScore) || 90))
+      ),
+      category: String(raw.category || "Eixo Emergente"),
+      rationale: fluidExplanation,
+      strategicExplanation: fluidExplanation,
+      synonyms: finalSynonyms,
+      contexts: verifiedContexts.slice(0, 3),
+      nuances: Array.isArray(raw.nuances)
+        ? raw.nuances.map((n) => String(n))
+        : [],
+      subthemes: Array.isArray(raw.subthemes)
+        ? (raw.subthemes as ClusterSubtheme[])
+        : [],
+      associatedThemes: Array.isArray(raw.associatedThemes)
+        ? raw.associatedThemes.map((t) => String(t))
+        : [],
+    });
+  }
+
+  audited.sort(
+    (a, b) =>
+      b.respondentCount - a.respondentCount || b.totalCount - a.totalCount
+  );
+
+  return {
+    clusters: audited,
+    totalRespondents,
+    droppedHallucinatedClustersCount,
+    replacedQuotesCount,
   };
 }
 

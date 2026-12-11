@@ -886,6 +886,133 @@ test("createPersistenceLayer em modo SQLite executa ciclo assíncrono completo d
   }
 });
 
+test("preserva contagem exata de respondentes com múltiplos parágrafos e detecta coluna ID no CSV", async () => {
+  const { computeCorpusStats, parseSurveyCsvOrText } = await import(
+    "./portugueseNlp"
+  );
+
+  // 1) CSV de coluna única com 3 respostas onde a 2ª possui dois parágrafos separados por linha em branco
+  const multiParagraphCsv = [
+    '"O que precisa melhorar?"',
+    '"Melhorar a educação pública."',
+    '"Primeiro parágrafo sobre violência policial.\n\nSegundo parágrafo pedindo controle externo."',
+    '"Proteger a saúde básica."',
+  ].join("\n");
+
+  const parsedSingle = parseSurveyCsvOrText(multiParagraphCsv, "pesquisa.csv");
+  assert.equal(parsedSingle.importedRowCount, 3);
+  assert.equal(parsedSingle.structuredResponses.length, 3);
+  assert.deepEqual(
+    parsedSingle.structuredResponses.map((r) => r.id),
+    ["1", "2", "3"]
+  );
+  // Passando structuredResponses evita que o parágrafo interno infle para 4 respondentes
+  assert.equal(
+    computeCorpusStats(parsedSingle.structuredResponses).totalRespondents,
+    3
+  );
+
+  // 2) CSV multi-coluna com coluna numérica ID preservada
+  const multiColCsv = [
+    "ID,Qual o foco editorial?",
+    '101,"Investigar corrupção municipal."',
+    '102,"Cobrir educação e transporte."',
+    '103,"Acompanhar saúde pública."',
+  ].join("\n");
+
+  const parsedMulti = parseSurveyCsvOrText(multiColCsv, "respostas_id.csv");
+  assert.equal(parsedMulti.importedRowCount, 3);
+  assert.deepEqual(
+    parsedMulti.structuredResponses.map((r) => r.id),
+    ["101", "102", "103"]
+  );
+  assert.equal(
+    computeCorpusStats(parsedMulti.structuredResponses).totalRespondents,
+    3
+  );
+});
+
+test("verifyAndAuditClusters recalcula contagens, usa fronteira de palavra Unicode, suporta expressões compostas e valida citações literais", async () => {
+  const { verifyAndAuditClusters } = await import("./portugueseNlp");
+
+  const responses = [
+    {
+      id: "10",
+      text: "A prioridade do país deveria ser reduzir a violência policial nas periferias.",
+    },
+    {
+      id: "11",
+      text: "Denunciar a violência policial e cobrar transparência pública.",
+    },
+    {
+      id: "12",
+      text: "A prioridade agora é investir em escolas e hospitais.",
+    },
+  ];
+
+  const audited = verifyAndAuditClusters(
+    [
+      {
+        canonical: "Violência Policial",
+        totalCount: 99, // estimativa exagerada da IA
+        respondentCount: 99,
+        respondentPct: 99.0,
+        category: "Segurança",
+        synonyms: [{ word: "violência policial", count: 99 }],
+        contexts: [
+          "A prioridade do país deveria ser reduzir a violência policial nas periferias.",
+          "Frase totalmente inventada e parafraseada pelo modelo que não existe.",
+        ],
+      },
+      {
+        canonical: "Rio",
+        totalCount: 5,
+        respondentCount: 5,
+        respondentPct: 50,
+        category: "Geografia",
+        synonyms: [{ word: "rio", count: 5 }], // só aparece dentro de "prioridade" -> falso positivo de substring!
+        contexts: ["rio"],
+      },
+      {
+        canonical: "Agronegócio",
+        totalCount: 12,
+        respondentCount: 10,
+        respondentPct: 33.3,
+        category: "Fantasma",
+        synonyms: [{ word: "agronegócio", count: 12 }],
+        contexts: ["O agronegócio domina tudo."],
+      },
+    ],
+    responses
+  );
+
+  // "Rio" (dentro de prioridade) e "Agronegócio" (inexistente) devem ser descartados
+  assert.equal(audited.droppedHallucinatedClustersCount, 2);
+  assert.equal(audited.clusters.length, 1);
+
+  const vp = audited.clusters[0];
+  assert.equal(vp.canonical, "Violência Policial");
+  assert.equal(vp.respondentCount, 2);
+  assert.equal(vp.totalCount, 2);
+  assert.equal(vp.respondentPct, 66.7);
+  assert.equal(audited.totalRespondents, 3);
+
+  // A citação literal verdadeira deve permanecer e a parafraseada deve ser substituída por uma real do corpus
+  assert.ok(
+    vp.contexts.some((q) =>
+      q.includes("reduzir a violência policial nas periferias")
+    )
+  );
+  assert.equal(
+    vp.contexts.some((q) => q.includes("totalmente inventada")),
+    false
+  );
+  assert.ok(
+    vp.contexts.some((q) => q.includes("Denunciar a violência policial"))
+  );
+  assert.ok(audited.replacedQuotesCount >= 1);
+});
+
 
 
 

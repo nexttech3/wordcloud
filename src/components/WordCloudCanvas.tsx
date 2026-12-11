@@ -1,4 +1,4 @@
-import React, { useMemo, useRef, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
   CloudDesignConfig,
   computeWordCloudLayout,
@@ -8,7 +8,138 @@ import {
   PlacedWord,
 } from "../utils/cloudLayout";
 import { InteractionStepTrace, WordCluster } from "../utils/portugueseNlp";
-import { Download, Maximize2, Sparkles, ZoomIn, ZoomOut } from "lucide-react";
+import {
+  Activity,
+  CheckCircle2,
+  Clock,
+  Download,
+  Loader2,
+  Maximize2,
+  Sparkles,
+  Terminal,
+  ZoomIn,
+  ZoomOut,
+} from "lucide-react";
+
+type StageStatus = "pending" | "running" | "done";
+
+interface PipelineProgressInfo {
+  percent: number;
+  phaseLabel: string;
+  stages: {
+    id: "quant" | "qual" | "classifier";
+    label: string;
+    status: StageStatus;
+  }[];
+}
+
+function formatDurationMmSs(ms: number): string {
+  const totalSec = Math.max(0, Math.floor(ms / 1000));
+  const mins = Math.floor(totalSec / 60);
+  const secs = totalSec % 60;
+  return `${String(mins).padStart(2, "0")}:${String(secs).padStart(2, "0")}`;
+}
+
+function getPhaseBadgeMeta(phase: InteractionStepTrace["phase"]): {
+  label: string;
+  className: string;
+} {
+  switch (phase) {
+    case "agent-quantitative":
+      return {
+        label: "AGENTE 1 · PYTHON",
+        className: "bg-cyan-500/15 text-cyan-300 border-cyan-500/30",
+      };
+    case "agent-qualitative":
+      return {
+        label: "AGENTE 2 · QUALITATIVO",
+        className: "bg-violet-500/15 text-violet-300 border-violet-500/30",
+      };
+    case "stage2-classifier":
+      return {
+        label: "ETAPA 2 · CLASSIFICADOR",
+        className: "bg-indigo-500/20 text-indigo-300 border-indigo-400/40",
+      };
+    case "dual-agent-merge":
+      return {
+        label: "FINALIZADO",
+        className: "bg-emerald-500/15 text-emerald-300 border-emerald-500/30",
+      };
+    default:
+      return {
+        label: "PIPELINE",
+        className: "bg-slate-700/60 text-slate-300 border-slate-600",
+      };
+  }
+}
+
+export function computePipelineProgress(
+  traces: InteractionStepTrace[]
+): PipelineProgressInfo {
+  const quantTraces = traces.filter((t) => t.phase === "agent-quantitative");
+  const qualTraces = traces.filter((t) => t.phase === "agent-qualitative");
+  const stage2Traces = traces.filter((t) => t.phase === "stage2-classifier");
+  const hasMergeTrace = traces.some((t) => t.phase === "dual-agent-merge");
+
+  const quantDone = quantTraces.some((t) => /conclu[ií]do/i.test(t.title));
+  const quantStatus: StageStatus = quantDone
+    ? "done"
+    : quantTraces.length > 0
+      ? "running"
+      : "pending";
+
+  const qualDone = qualTraces.some(
+    (t) => t.stepType === "reflection_output" || /conclu[ií]do/i.test(t.title)
+  );
+  const qualStatus: StageStatus = qualDone
+    ? "done"
+    : qualTraces.length > 0
+      ? "running"
+      : "pending";
+
+  const stage2Done =
+    hasMergeTrace || stage2Traces.some((t) => /conclu[ií]do/i.test(t.title));
+  const stage2Status: StageStatus = stage2Done
+    ? "done"
+    : stage2Traces.length > 0
+      ? "running"
+      : "pending";
+
+  let percent = 6;
+  if (quantStatus === "done") {
+    percent += 32;
+  } else if (quantStatus === "running") {
+    percent += Math.min(24, 8 + Math.max(0, quantTraces.length - 1) * 4);
+  }
+
+  if (qualStatus === "done") {
+    percent += 32;
+  } else if (qualStatus === "running") {
+    percent += Math.min(24, 8 + Math.max(0, qualTraces.length - 1) * 4);
+  }
+
+  if (stage2Status === "done") {
+    percent = hasMergeTrace ? 100 : Math.max(percent, 96);
+  } else if (stage2Status === "running") {
+    const stage2Floor = Math.min(92, 72 + Math.max(0, stage2Traces.length - 1) * 5);
+    percent = Math.max(percent, stage2Floor);
+  }
+
+  const phaseLabel =
+    stage2Status !== "pending"
+      ? "Fase 2 de 2 — Classificador finalizando"
+      : "Fase 1 de 2 — 2 Agentes em paralelo";
+
+  return {
+    percent: Math.min(100, Math.max(6, percent)),
+    phaseLabel,
+    stages: [
+      { id: "quant", label: "Agente 1 · Python", status: quantStatus },
+      { id: "qual", label: "Agente 2 · Qualitativo", status: qualStatus },
+      { id: "classifier", label: "Etapa 2 · Classificador", status: stage2Status },
+    ],
+  };
+}
 
 interface WordCloudCanvasProps {
   clusters: WordCluster[];
@@ -17,6 +148,8 @@ interface WordCloudCanvasProps {
   onSelectCluster: (id: string) => void;
   isLoadingAi: boolean;
   liveTraces: InteractionStepTrace[];
+  analysisStartedAt?: number | null;
+  lastHeartbeatAt?: number | null;
   onRunAnalysis?: () => void;
   hasInputData?: boolean;
   inputSummary?: string;
@@ -29,13 +162,31 @@ export const WordCloudCanvas: React.FC<WordCloudCanvasProps> = ({
   onSelectCluster,
   isLoadingAi,
   liveTraces,
+  analysisStartedAt,
+  lastHeartbeatAt,
   onRunAnalysis,
   hasInputData = false,
   inputSummary,
 }) => {
   const svgRef = useRef<SVGSVGElement | null>(null);
+  const logContainerRef = useRef<HTMLDivElement | null>(null);
   const [zoom, setZoom] = useState<number>(1);
   const [hoveredWord, setHoveredWord] = useState<PlacedWord | null>(null);
+  const [nowMs, setNowMs] = useState<number>(() => Date.now());
+
+  useEffect(() => {
+    if (!isLoadingAi) return;
+    setNowMs(Date.now());
+    const timer = window.setInterval(() => {
+      setNowMs(Date.now());
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [isLoadingAi]);
+
+  useEffect(() => {
+    if (!isLoadingAi || !logContainerRef.current) return;
+    logContainerRef.current.scrollTop = logContainerRef.current.scrollHeight;
+  }, [isLoadingAi, liveTraces.length]);
 
   const palette = useMemo(
     () =>
@@ -171,6 +322,15 @@ export const WordCloudCanvas: React.FC<WordCloudCanvasProps> = ({
   };
 
   const latestTrace = liveTraces[liveTraces.length - 1];
+  const progress = useMemo(
+    () => computePipelineProgress(liveTraces),
+    [liveTraces]
+  );
+  const elapsedMs = analysisStartedAt ? Math.max(0, nowMs - analysisStartedAt) : 0;
+  const heartbeatAgeSec = lastHeartbeatAt
+    ? Math.max(0, Math.floor((nowMs - lastHeartbeatAt) / 1000))
+    : 0;
+  const heartbeatHealthy = heartbeatAgeSec <= 15;
 
   return (
     <section
@@ -260,28 +420,172 @@ export const WordCloudCanvas: React.FC<WordCloudCanvasProps> = ({
           minHeight: "480px",
         }}
       >
-        {isLoadingAi && (
-          <div className="absolute inset-0 z-20 flex flex-col items-center justify-center bg-slate-900/85 backdrop-blur-xs text-white px-6 text-center">
-            <div className="w-8 h-8 border-2 border-indigo-400 border-t-transparent rounded-full animate-spin mb-3" />
-            <p className="text-base font-semibold tracking-wide">
-              {latestTrace
-                ? latestTrace.title
-                : "Executando Pipeline Interactions API..."}
-            </p>
-            <p className="text-xs text-slate-300 mt-1.5 max-w-xl leading-relaxed">
-              {latestTrace
-                ? latestTrace.detail
-                : "Passo 1: Lendo todas as respostas abertas e refletindo sobre a pergunta geradora..."}
-            </p>
-            {liveTraces.length > 1 && (
-              <div className="mt-4 text-[11px] font-mono-tabular text-indigo-300">
-                {liveTraces.length} etapas de reflexão concluídas em tempo real
+        {isLoadingAi ? (
+          <div className="relative z-20 min-h-[480px] bg-slate-900/95 text-slate-100 p-6 sm:p-8 flex flex-col justify-between gap-5">
+            {/* Top Status Row: Phase Label, Timer & Heartbeat */}
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div className="space-y-1">
+                <div className="flex items-center gap-2 text-xs font-semibold uppercase tracking-wider text-indigo-300">
+                  <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
+                  <span>{progress.phaseLabel}</span>
+                </div>
+                <p className="text-base sm:text-lg font-bold text-white leading-snug">
+                  {latestTrace
+                    ? latestTrace.title
+                    : "Iniciando 2 Agentes em paralelo..."}
+                </p>
               </div>
-            )}
-          </div>
-        )}
 
-        {clusters.length === 0 ? (
+              <div className="flex flex-wrap items-center gap-2.5 text-xs font-mono-tabular shrink-0">
+                <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-slate-800 border border-slate-700 text-slate-200">
+                  <Clock className="w-3.5 h-3.5 text-indigo-400" />
+                  {formatDurationMmSs(elapsedMs)}
+                </span>
+                <span
+                  className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border ${
+                    heartbeatHealthy
+                      ? "bg-emerald-950/60 border-emerald-700/50 text-emerald-300"
+                      : "bg-amber-950/60 border-amber-700/50 text-amber-300"
+                  }`}
+                >
+                  <Activity
+                    className={`w-3.5 h-3.5 ${
+                      heartbeatHealthy ? "animate-pulse" : ""
+                    }`}
+                  />
+                  {heartbeatHealthy
+                    ? `Conexão ativa · último sinal há ${heartbeatAgeSec}s`
+                    : `Sem sinal há ${heartbeatAgeSec}s...`}
+                </span>
+              </div>
+            </div>
+
+            {/* Real Progress Bar */}
+            <div className="space-y-2">
+              <div className="flex items-center justify-between text-xs">
+                <span className="text-slate-300 line-clamp-1">
+                  {latestTrace?.detail ||
+                    "Preparando arquivo CSV e instruções dos especialistas..."}
+                </span>
+                <span className="font-mono-tabular font-bold text-indigo-300 shrink-0 ml-3">
+                  {progress.percent}%
+                </span>
+              </div>
+              <div
+                role="progressbar"
+                aria-label="Progresso da análise com agentes"
+                aria-valuemin={0}
+                aria-valuemax={100}
+                aria-valuenow={progress.percent}
+                className="w-full h-2.5 bg-slate-800 rounded-full overflow-hidden border border-slate-700/80"
+              >
+                <div
+                  className="h-full bg-gradient-to-r from-indigo-500 via-violet-500 to-emerald-400 transition-all duration-500 ease-out"
+                  style={{ width: `${progress.percent}%` }}
+                />
+              </div>
+            </div>
+
+            {/* 3 Stage Status Chips */}
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+              {progress.stages.map((stage) => (
+                <div
+                  key={stage.id}
+                  className={`rounded-xl border px-3.5 py-2.5 flex items-center justify-between gap-2 text-xs transition-colors ${
+                    stage.status === "done"
+                      ? "bg-emerald-950/40 border-emerald-700/50 text-emerald-200"
+                      : stage.status === "running"
+                        ? "bg-indigo-950/60 border-indigo-500/60 text-white"
+                        : "bg-slate-800/60 border-slate-700/70 text-slate-400"
+                  }`}
+                >
+                  <div className="flex items-center gap-2 font-semibold truncate">
+                    {stage.status === "done" ? (
+                      <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
+                    ) : stage.status === "running" ? (
+                      <Loader2 className="w-4 h-4 text-indigo-400 animate-spin shrink-0" />
+                    ) : (
+                      <span className="w-2 h-2 rounded-full bg-slate-500 mx-1 shrink-0" />
+                    )}
+                    <span className="truncate">{stage.label}</span>
+                  </div>
+                  <span className="text-[11px] font-mono-tabular shrink-0">
+                    {stage.status === "done"
+                      ? "Concluído"
+                      : stage.status === "running"
+                        ? "Em andamento"
+                        : "Aguardando"}
+                  </span>
+                </div>
+              ))}
+            </div>
+
+            {/* Real-Time Execution Log */}
+            <div className="border border-slate-800 bg-slate-950/90 rounded-xl overflow-hidden flex flex-col">
+              <div className="flex items-center justify-between px-3.5 py-2 border-b border-slate-800 bg-slate-950 text-[11px] text-slate-400">
+                <span className="inline-flex items-center gap-1.5 font-semibold text-slate-300">
+                  <Terminal className="w-3.5 h-3.5 text-indigo-400" />
+                  Log em Tempo Real ({liveTraces.length}{" "}
+                  {liveTraces.length === 1 ? "evento" : "eventos"})
+                </span>
+                <span className="font-mono-tabular">
+                  Stream NDJSON ativo
+                </span>
+              </div>
+
+              <div
+                ref={logContainerRef}
+                className="max-h-56 overflow-y-auto p-3 space-y-2 text-xs"
+              >
+                {liveTraces.length === 0 ? (
+                  <div className="text-slate-500 font-mono-tabular text-[11px] py-2">
+                    Aguardando primeiros eventos do servidor...
+                  </div>
+                ) : (
+                  liveTraces.map((tr, idx) => {
+                    const badge = getPhaseBadgeMeta(tr.phase);
+                    const relSec =
+                      analysisStartedAt && tr.timestamp
+                        ? `+${formatDurationMmSs(tr.timestamp - analysisStartedAt)}`
+                        : `#${idx + 1}`;
+                    return (
+                      <div
+                        key={idx}
+                        className="border-b border-slate-800/70 pb-2 last:border-b-0 last:pb-0 space-y-1"
+                      >
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="font-mono-tabular text-[10px] text-slate-500">
+                            {relSec}
+                          </span>
+                          <span
+                            className={`px-1.5 py-0.5 rounded border text-[10px] font-semibold font-mono-tabular ${badge.className}`}
+                          >
+                            {badge.label}
+                          </span>
+                          <span className="font-semibold text-slate-100">
+                            {tr.title}
+                          </span>
+                        </div>
+                        {tr.detail && (
+                          <p
+                            className={`text-[11px] text-slate-400 leading-relaxed whitespace-pre-wrap break-words pl-1 ${
+                              tr.stepType === "code_execution"
+                                ? "font-mono-tabular text-slate-300"
+                                : ""
+                            }`}
+                          >
+                            {tr.detail.slice(0, 220)}
+                            {tr.detail.length > 220 ? "..." : ""}
+                          </p>
+                        )}
+                      </div>
+                    );
+                  })
+                )}
+              </div>
+            </div>
+          </div>
+        ) : clusters.length === 0 ? (
           <div className="flex flex-col items-center justify-center py-24 px-6 text-center space-y-3">
             <p
               className={`text-base font-semibold ${

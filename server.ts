@@ -11,6 +11,12 @@ import {
   type PublicUserRecord,
   SlidingWindowRateLimiter,
 } from "./src/utils/authStore.ts";
+import {
+  parseSurveyCsvOrText,
+  splitPastedResponses,
+  type SurveyResponseRow,
+  verifyAndAuditClusters,
+} from "./src/utils/portugueseNlp.ts";
 import { createPersistenceLayer } from "./src/utils/persistenceLayer.ts";
 
 const __filename = fileURLToPath(import.meta.url);
@@ -259,9 +265,16 @@ async function startServer() {
   /**
    * Authentication & Initial Admin Bootstrap Routes
    */
-  app.get("/api/auth/status", async (_req, res) => {
+  app.get("/api/auth/status", async (req, res) => {
     try {
-      res.json(await persistence.getAuthStatus());
+      const [status, user] = await Promise.all([
+        persistence.getAuthStatus(),
+        getAuthenticatedUser(req),
+      ]);
+      res.json({
+        ...status,
+        user,
+      });
     } catch (err: unknown) {
       res.status(500).json({
         error:
@@ -696,7 +709,9 @@ async function startServer() {
         return;
       }
 
-      const HIGH_TIMEOUT_MS = 300000; // 5 minutes per specialist agent
+      const STAGE1_TIMEOUT_MS = 180000; // 3 minutes per parallel Stage 1 agent
+      const STAGE2_SANDBOX_TIMEOUT_MS = 120000; // 2 minutes for Antigravity Stage 2 classifier
+      const STAGE2_FALLBACK_TIMEOUT_MS = 90000; // 90s for fast structured classifier fallback
       const targetMaxClusters = Math.min(60, Math.max(10, Number(maxTerms) || 28));
 
       const compactFrequencies = (preAggregatedClusters || [])
@@ -721,45 +736,54 @@ async function startServer() {
       const hasOriginalCsv =
         typeof rawCsvContent === "string" && rawCsvContent.trim().length > 0;
 
-      const csvFirstLineHeader = hasOriginalCsv
-        ? rawCsvContent
-            .replace(/^\uFEFF/, "")
-            .split(/\r?\n/)
-            .map((l: string) => l.trim())
-            .find((l: string) => l.length > 0)
-            ?.replace(/^["']|["']$/g, "")
-            .trim()
-        : undefined;
+      const parsedUploaded = hasOriginalCsv
+        ? parseSurveyCsvOrText(rawCsvContent, csvFileName || "pesquisa.csv")
+        : null;
+
+      const responses: SurveyResponseRow[] = parsedUploaded
+        ? parsedUploaded.structuredResponses
+        : splitPastedResponses(String(rawCorpusText || ""));
+
+      const exactTotalRespondents = responses.length;
 
       const effectiveQuestion =
         (surveyQuestion || "").trim() ||
-        csvFirstLineHeader ||
+        parsedUploaded?.detectedQuestion ||
         "Questão aberta da pesquisa.";
 
-      const escapeCsvCell = (val: string) =>
-        `"${val.replace(/"/g, '""').replace(/\r?\n/g, " ")}"`;
-      const responseLines = String(rawCorpusText || "")
-        .split(/\n\s*\n+|\n+/)
-        .map((l) => l.trim())
-        .filter((l) => l.length > 1);
+      // Escape RFC 4180 keeping internal paragraphs intact inside quotes so csv.DictReader sees 1 row = 1 respondent
+      const escapeRfc4180Cell = (val: string) =>
+        `"${String(val || "").replace(/"/g, '""')}"`;
 
-      const mountedCsvContent = hasOriginalCsv
-        ? rawCsvContent.trim()
-        : [
-            `"id_resposta",${escapeCsvCell(effectiveQuestion)}`,
-            ...responseLines.map(
-              (line, idx) => `"${idx + 1}",${escapeCsvCell(line)}`
-            ),
-          ].join("\n");
+      const mountedCsvContent = [
+        `"id_respondente",${escapeRfc4180Cell(effectiveQuestion)}`,
+        ...responses.map(
+          (r) => `${escapeRfc4180Cell(r.id)},${escapeRfc4180Cell(r.text)}`
+        ),
+      ].join("\n");
 
-      const rawInputLength = hasOriginalCsv
-        ? rawCsvContent.length
-        : (rawCorpusText || "").length;
+      const formattedWithIds = responses
+        .map((r) => `[ID ${r.id}] ${r.text}`)
+        .join("\n\n");
+
+      const rawInputLength = mountedCsvContent.length;
       const truncatedForQualitative = rawInputLength > 500000;
 
-      const fullCorpusPayload = hasOriginalCsv
-        ? `ARQUIVO CSV ORIGINAL (${csvFileName || "pesquisa.csv"} — 1ª linha é a pergunta geradora, 2ª linha em diante são as respostas):\n"""\n${rawCsvContent.slice(0, 500000)}\n"""`
-        : `RESPOSTAS ABERTAS DOS PARTICIPANTES:\n"""\n${(rawCorpusText || "").slice(0, 500000)}\n"""`;
+      const fullCorpusPayload = `RESPOSTAS ABERTAS DOS ${exactTotalRespondents} PARTICIPANTES (CADA BLOCO [ID X] = 1 RESPONDENTE):\n"""\n${formattedWithIds.slice(0, 500000)}\n"""`;
+
+      const buildBalancedCorpusSample = (maxChars = 45000): string => {
+        const source = formattedWithIds;
+        if (source.length <= maxChars) return source;
+        const partLen = Math.floor(maxChars / 3);
+        const midStart = Math.max(0, Math.floor((source.length - partLen) / 2));
+        return [
+          source.slice(0, partLen),
+          "\n...[amostra intermediária]...\n",
+          source.slice(midStart, midStart + partLen),
+          "\n...[amostra final]...\n",
+          source.slice(source.length - partLen),
+        ].join("");
+      };
 
       const ai = getAiClient(apiKey);
       const SANDBOX_CSV_PATH = "data/pesquisa.csv";
@@ -1041,7 +1065,7 @@ Calcule em Python e imprima um resumo estruturado contendo:
             },
             input: directQuantPrompt,
           },
-          { timeout: HIGH_TIMEOUT_MS }
+          { timeout: STAGE1_TIMEOUT_MS }
         );
 
         const extracted = extractStepText(
@@ -1098,22 +1122,23 @@ Calcule em Python e imprima um resumo estruturado contendo:
             },
           });
 
-          const quantSandboxPrompt = `ARQUIVO CSV DA PESQUISA MONTADO NO WORKSPACE:
+          const quantSandboxPrompt = `ARQUIVO CSV PADRONIZADO NO WORKSPACE:
 Caminho: ${SANDBOX_CSV_PATH}
-- 1ª LINHA (CABEÇALHO): Pergunta geradora da pesquisa -> "${effectiveQuestion}"
-- 2ª LINHA EM DIANTE: Respostas abertas dos participantes.
+- TOTAL EXATO DE RESPONDENTES NO ARQUIVO: ${exactTotalRespondents}
+- COLUNAS (RFC 4180): "id_respondente" (ID único de cada respondente) e a coluna da pergunta "${effectiveQuestion}".
+- IMPORTANTE: Uma mesma resposta pode conter múltiplos parágrafos dentro das aspas; SEMPRE use csv.DictReader e conte por "id_respondente" único.
 
 PALAVRAS BLOQUEADAS PELO ANALISTA:
 ${(customStopwords || []).join(", ") || "Nenhuma"}
 
 SUA MISSÃO NA ETAPA 1 (AGENTE QUANTITATIVO):
-1. Use Python (csv.reader) para ler 100% de "${SANDBOX_CSV_PATH}" (detectando automaticamente se é coluna única ou multi-coluna, escolhendo a coluna de respostas abertas caso haja múltiplas colunas).
+1. Use Python (csv.DictReader) para ler 100% dos ${exactTotalRespondents} registros de "${SANDBOX_CSV_PATH}", identificando cada respondente pelo campo "id_respondente".
 2. Remova conectores em português, palavras bloqueadas e palavras que apenas repetem o enunciado da pergunta "${effectiveQuestion}".
 3. Calcule e salve um arquivo "data/quant_audit.json" no workspace (e também imprima um resumo claro na resposta) contendo:
    - "survey_question": pergunta detectada no cabeçalho
-   - "total_respondents": quantidade real de respostas não vazias
-   - "top_terms": os 60 termos/radicais e bigramas mais frequentes com {"term", "mentions", "respondents", "pct", "variants"}
-   - "cooccurrences": principais termos que aparecem juntos nas mesmas respostas
+   - "total_respondents": ${exactTotalRespondents}
+   - "top_terms": os 60 termos/radicais e bigramas mais frequentes com {"term", "mentions", "respondents", "pct", "variants", "sample_quotes"} (contando respondentes únicos via set de id_respondente e incluindo até 2 trechos literais curtos em "sample_quotes")
+   - "cooccurrences": principais termos que aparecem juntos dentro do mesmo id_respondente
 4. NÃO invente categorias ainda — um Agente Classificador na Etapa 2 combinará sua auditoria numérica com a análise qualitativa do Agente 2 nesta mesma sessão.`;
 
           try {
@@ -1137,7 +1162,7 @@ SUA MISSÃO NA ETAPA 1 (AGENTE QUANTITATIVO):
                 },
                 input: quantSandboxPrompt,
               },
-              { timeout: HIGH_TIMEOUT_MS }
+              { timeout: STAGE1_TIMEOUT_MS }
             );
 
             const extracted = extractStepText(
@@ -1263,7 +1288,7 @@ Liste de 4 a 7 eixos temáticos orgânicos que emergiram exclusivamente destas r
               },
               input: qualitativePrompt,
             },
-            { timeout: HIGH_TIMEOUT_MS }
+            { timeout: STAGE1_TIMEOUT_MS }
           );
         } catch (carbonErr: unknown) {
           console.warn(
@@ -1279,7 +1304,7 @@ Liste de 4 a 7 eixos temáticos orgânicos que emergiram exclusivamente destas r
               },
               input: qualitativePrompt,
             },
-            { timeout: HIGH_TIMEOUT_MS }
+            { timeout: STAGE1_TIMEOUT_MS }
           );
         }
 
@@ -1346,16 +1371,20 @@ Liste de 4 a 7 eixos temáticos orgânicos que emergiram exclusivamente destas r
             },
           });
 
-          const qualSandboxPrompt = `ARQUIVO CSV DA PESQUISA MONTADO NO WORKSPACE:
+          const qualSandboxPrompt = `ARQUIVO CSV PADRONIZADO NO WORKSPACE:
 Caminho: ${SANDBOX_CSV_PATH}
-- 1ª LINHA (CABEÇALHO): Pergunta geradora da pesquisa -> "${effectiveQuestion}"
-- 2ª LINHA EM DIANTE: Respostas abertas dos participantes.
+- TOTAL EXATO DE RESPONDENTES NO ARQUIVO: ${exactTotalRespondents}
+- COLUNAS (RFC 4180): "id_respondente" (ID único de cada respondente) e a coluna da pergunta "${effectiveQuestion}".
 
 PALAVRAS BLOQUEADAS PELO ANALISTA:
 ${(customStopwords || []).join(", ") || "Nenhuma"}
 
 SUA MISSÃO NA ETAPA 1 (AGENTE QUALITATIVO SÊNIOR):
-1. Leia integralmente as respostas em "${SANDBOX_CSV_PATH}" (usando Python/ferramentas de leitura de arquivo se o CSV for grande, amostrando estrategicamente e lendo blocos completos sem perder nuances) à luz do System Prompt e da Pergunta Geradora.
+1. ${
+            truncatedForQualitative
+              ? `Devido ao grande volume (> 500 mil caracteres), leia blocos estratificados representativos cobrindo início, meio e fim das ${exactTotalRespondents} respostas em "${SANDBOX_CSV_PATH}" (usando csv.DictReader por "id_respondente") à luz do System Prompt e da Pergunta Geradora.`
+              : `Leia 100% das ${exactTotalRespondents} respostas em "${SANDBOX_CSV_PATH}" (usando csv.DictReader por "id_respondente") à luz do System Prompt e da Pergunta Geradora.`
+          }
 2. NÃO presuma nem force nenhum tema externo pré-concebido. Descubra os temas, significados e eixos exclusivamente a partir do que está escrito neste arquivo.
 3. Responda usando EXATAMENTE estes três marcadores:
 
@@ -1393,7 +1422,7 @@ Liste de 4 a 7 eixos temáticos orgânicos que emergiram exclusivamente destas r
                 },
                 input: qualSandboxPrompt,
               },
-              { timeout: HIGH_TIMEOUT_MS }
+              { timeout: STAGE1_TIMEOUT_MS }
             );
 
             const extracted = extractStepText(
@@ -1500,6 +1529,8 @@ Liste de 4 a 7 eixos temáticos orgânicos que emergiram exclusivamente destas r
 PERGUNTA GERADORA DA PESQUISA:
 "${effectiveQuestion}"
 
+TOTAL EXATO DE RESPONDENTES: ${exactTotalRespondents} (coluna "id_respondente" em ${SANDBOX_CSV_PATH}).
+
 PALAVRAS BLOQUEADAS PELO ANALISTA:
 ${(customStopwords || []).join(", ") || "Nenhuma"}
 
@@ -1518,7 +1549,7 @@ ${qualResult.analyticalReport}
 AUDITORIA QUANTITATIVA DO AGENTE 1:
 ${quantResult.auditSummary.slice(0, 16000)}
 
-${includeRawCorpus ? `\nCORPUS PARA VERIFICAÇÃO DE CITAÇÕES:\n${fullCorpusPayload.slice(0, 250000)}\n` : ""}
+${includeRawCorpus ? `\nCORPUS BALANCEADO PARA VERIFICAÇÃO DE CITAÇÕES:\n${buildBalancedCorpusSample(45000)}\n` : ""}
 
 SUA MISSÃO COMO CLASSIFICADOR (USE PYTHON SOBRE "${SANDBOX_CSV_PATH}" SE ESTIVER NO SANDBOX):
 1. Selecione até ${targetMaxClusters} conceitos canônicos (1 a 3 palavras cada) que representem fielmente o que os participantes responderam à pergunta "${effectiveQuestion}". Descarte conectores e palavras que apenas repetem o enunciado da pergunta.
@@ -1576,7 +1607,7 @@ SUA MISSÃO COMO CLASSIFICADOR (USE PYTHON SOBRE "${SANDBOX_CSV_PATH}" SE ESTIVE
               },
               input: buildClassifierPrompt(false),
             },
-            { timeout: HIGH_TIMEOUT_MS }
+            { timeout: STAGE2_SANDBOX_TIMEOUT_MS }
           );
 
           const stage2Extracted = extractStepText(
@@ -1616,27 +1647,60 @@ SUA MISSÃO COMO CLASSIFICADOR (USE PYTHON SOBRE "${SANDBOX_CSV_PATH}" SE ESTIVE
                 detail: `${Array.isArray(parsedStage2.clusters) ? parsedStage2.clusters.length : 0} conceitos classificados em eixos emergentes.`,
               },
             });
+          } else {
+            sendEvent({
+              type: "trace",
+              trace: {
+                phase: "stage2-classifier",
+                stepType: "status",
+                title: "Etapa 2: Alternando para Classificador Estruturado Rápido",
+                detail:
+                  "A saída da sessão Antigravity não continha JSON de clusters válido. Consolidando com formato JSON estruturado.",
+              },
+            });
           }
         } catch (stage2Err: unknown) {
+          const stage2Msg =
+            stage2Err instanceof Error ? stage2Err.message : String(stage2Err);
           console.warn(
             "Aviso no Classificador Etapa 2 (Antigravity), consolidando via JSON estruturado:",
-            stage2Err instanceof Error ? stage2Err.message : String(stage2Err)
+            stage2Msg
           );
+          sendEvent({
+            type: "trace",
+            trace: {
+              phase: "stage2-classifier",
+              stepType: "status",
+              title: "Etapa 2: Alternando para Classificador Estruturado Rápido",
+              detail: stage2Msg.slice(0, 220),
+            },
+          });
         }
       }
 
       if (!classifierParsed) {
+        sendEvent({
+          type: "trace",
+          trace: {
+            phase: "stage2-classifier",
+            stepType: "status",
+            title: "Etapa 2 — Estruturando JSON e Citações Finais (Classificador)",
+            detail:
+              "Consolidando auditoria quantitativa + taxonomia emergente em formato JSON estruturado...",
+          },
+        });
+
         const fallbackClassifierInteraction = await ai.interactions.create(
           {
             model: "gemini-4-neon",
             system_instruction: effectiveSystemPrompt,
             generation_config: {
-              thinking_level: "medium",
+              thinking_level: "low",
             },
             input: buildClassifierPrompt(true),
             response_format: classifierResponseFormat,
           },
-          { timeout: HIGH_TIMEOUT_MS }
+          { timeout: STAGE2_FALLBACK_TIMEOUT_MS }
         );
 
         const fbExtracted = extractStepText(
@@ -1660,17 +1724,33 @@ SUA MISSÃO COMO CLASSIFICADOR (USE PYTHON SOBRE "${SANDBOX_CSV_PATH}" SE ESTIVE
             phase: "stage2-classifier",
             stepType: "status",
             title: "Etapa 2 Concluída: Classificação Estruturada",
-            detail: `${Array.isArray(classifierParsed.clusters) ? classifierParsed.clusters.length : 0} conceitos classificados em eixos emergentes.`,
+            detail: `${Array.isArray(classifierParsed?.clusters) ? classifierParsed.clusters.length : 0} conceitos classificados em eixos emergentes.`,
           },
         });
       }
 
-      const mergedClusters = Array.isArray(classifierParsed.clusters)
+      const mergedClusters = Array.isArray(classifierParsed?.clusters)
         ? classifierParsed.clusters
         : [];
+
+      const audited = verifyAndAuditClusters(
+        mergedClusters as Record<string, unknown>[],
+        responses
+      );
+
+      if (audited.clusters.length === 0) {
+        sendEvent({
+          type: "error",
+          error:
+            "Os agentes concluíram o processamento, mas nenhum conceito classificado pôde ser confirmado nas respostas reais do arquivo.",
+        });
+        finishStream();
+        return;
+      }
+
       const mergedExecutiveSummary =
         qualResult.executiveSummary ||
-        (typeof classifierParsed.executiveSummary === "string"
+        (typeof classifierParsed?.executiveSummary === "string"
           ? classifierParsed.executiveSummary
           : "Análise concluída pelos agentes.");
 
@@ -1679,10 +1759,8 @@ SUA MISSÃO COMO CLASSIFICADOR (USE PYTHON SOBRE "${SANDBOX_CSV_PATH}" SE ESTIVE
         trace: {
           phase: "dual-agent-merge",
           stepType: "status",
-          title: finalUsedSandbox
-            ? "Pipeline Antigravity Concluído (2 Agentes + Classificador)"
-            : "Pipeline Concluído (2 Agentes + Classificador)",
-          detail: `${mergedClusters.length} conceitos classificados dinamicamente sem temas pré-fixados.`,
+          title: "Auditoria Determinística Concluída (100% das Respostas)",
+          detail: `${audited.clusters.length} conceitos verificados em ${audited.totalRespondents} respondentes únicos (descartados=${audited.droppedHallucinatedClustersCount}, citações substituídas/verificadas=${audited.replacedQuotesCount}).`,
         },
       });
 
@@ -1690,7 +1768,8 @@ SUA MISSÃO COMO CLASSIFICADOR (USE PYTHON SOBRE "${SANDBOX_CSV_PATH}" SE ESTIVE
         type: "result",
         data: {
           ...classifierParsed,
-          clusters: mergedClusters,
+          clusters: audited.clusters,
+          totalRespondents: audited.totalRespondents,
           executiveSummary: mergedExecutiveSummary,
           analyticalReport: qualResult.analyticalReport,
           step1Reflection: qualResult.step1Reflection,
@@ -1698,8 +1777,7 @@ SUA MISSÃO COMO CLASSIFICADOR (USE PYTHON SOBRE "${SANDBOX_CSV_PATH}" SE ESTIVE
           qualInteractionId: qualResult.interactionId,
           sessionInteractionId: finalSessionId,
           lastInteractionId: finalSessionId,
-          truncatedForQualitative:
-            truncatedForQualitative && !finalUsedSandbox,
+          truncatedForQualitative: truncatedForQualitative,
           sourceMode: finalUsedSandbox
             ? "antigravity-sandbox"
             : "interactions-2step",

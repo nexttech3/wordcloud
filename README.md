@@ -179,12 +179,13 @@ O repositório já inclui `Dockerfile` (Node 22, build do Vite e inicialização
 2. **Permissão IAM para Persistência no Firestore**:
    - Na aba **Security** do serviço Cloud Run, verifique a **Service Account** associada ao container (ex.: `<PROJECT_NUMBER>-compute@developer.gserviceaccount.com` ou uma conta dedicada) e garanta a permissão **`Cloud Datastore User` (`roles/datastore.user`)** no projeto `nimble-sight-456114-d6`.
    - Caso o serviço Cloud Run rode no mesmo projeto do Firestore, o app detecta o ambiente Cloud Run (`K_SERVICE`), valida o banco configurado e ativa o **Google Cloud Firestore** automaticamente ao subir.
-3. **Variáveis de Ambiente recomendadas no Cloud Run**:
+3. **Variáveis de Ambiente e Timeout recomendados no Cloud Run**:
+   - **Request Timeout (`--timeout=900`)**: recomenda-se configurar o Request Timeout para **`900s` (15 minutos)** no serviço Cloud Run (*Edit & deploy new revision → Container(s) → Settings → Request timeout*, ou `gcloud run services update analisepesquisa --timeout=900`). Manter a resposta via streaming HTTP longo preserva o *scale-to-zero* sem sofrer throttling de CPU entre requisições (como aconteceria com jobs em background sem *CPU always allocated*).
    - `GEMINI_API_KEY`: sua chave da API Gemini *(ou configure depois pelo Módulo Admin, que também persiste no Firestore)*.
    - `ADMIN_EMAIL` e `ADMIN_PASSWORD`: recomendados para fixar o administrador master via Secrets.
    - `PERSISTENCE_BACKEND=firestore` *(opcional; já é o padrão automático no Cloud Run)*.
-4. **Verificação pós-deploy**:
-   - Acesse `GET /api/health` e confirme `"backend": "firestore"`.
+4. **Verificação pós-deploy (Persistência de Sessões e Análises)**:
+   - Acesse `GET /api/health` e confirme `"backend": "firestore"`. Se estiver em `"sqlite"`, tokens de login se perdem caso o Cloud Run reinicie ou escale para múltiplas instâncias (causando `401`).
    - No **Módulo Admin → Blindagem & Persistência**, o card **Persistência de Dados** exibirá `Google Cloud Firestore — Pronto para Cloud Run`.
 
 ### Comandos Principais
